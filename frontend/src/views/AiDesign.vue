@@ -76,6 +76,7 @@
         :progress="loadingProgress"
         :step-label="loadingText"
         :failed="designFailed"
+        :read-error="!!retryDesignRead"
         :task-stage="designTaskStage"
         :selected-label="designSelectedLabel"
         :elapsed-sec="designElapsedSec"
@@ -113,6 +114,13 @@
         @close="exitCoreFeature"
       />
 
+      <button v-if="activeCoreFeature === 'strategy' && retryCheckRead && !checkingStrategy"
+        class="app-btn app-btn--primary" data-testid="retry-check-result" @click="retryCheckRead()">
+        重新读取检查结果
+      </button>
+      <p v-if="activeCoreFeature === 'design' && designStep === 'result' && designResult?.unsaved"
+        role="alert" class="text-down">方案未保存，请勿刷新页面。可在本页查看配置。</p>
+
       <!-- Error Detail Modal (standalone, not in the v-if chain) -->
       <AppModal v-model="showErrorModal" title="❌ 设计任务失败" :closable="true" size="sm">
         <div class="error-detail-content">{{ errorDetail }}</div>
@@ -126,12 +134,11 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { portfolioApi } from '../api'
 import { usePortfolioStore } from '../stores/portfolio'
 import { useTaskStore } from '../stores/task'
 import { useToastStore } from '../stores/toast'
-import { formatDate } from '../utils/formatDate'
 import DesignWizard from '../components/design/DesignWizard.vue'
 import DesignLoading from '../components/design/DesignLoading.vue'
 import DesignResult from '../components/design/DesignResult.vue'
@@ -144,7 +151,7 @@ import AppModal from '../components/ui/AppModal.vue'
 // - active prop 与 O15 复位逻辑删除（路由重挂载天然复位状态）
 // - applied emit 删除——应用方案后直调 portfolioStore 刷新三仓
 const store = usePortfolioStore()
-const toast = useToastStore()
+const toast = useToastStore().show
 const taskStore = useTaskStore()
 
 // State
@@ -174,35 +181,39 @@ const showErrorModal = ref(false)
 const errorDetail = ref('')
 const showStrategyModal = ref(false)
 
-// Timer refs for cleanup (prevent resource leaks on navigation)
-let designPollTimer = null
-let designTimeoutTimer = null
-let strategyPollTimer = null
-let strategyTimeoutTimer = null
+// 页面同一时间只有一个任务面板。退出或重开后，之前的请求不再改动界面。
+let pageVersion = 0
+let stopWaiting = null
+const retryDesignRead = ref(null)
+const retryCheckRead = ref(null)
+const isActive = task => ['pending', 'running', 'quick_ready'].includes(task.status)
+
+function detachTask() {
+  pageVersion++
+  stopWaiting?.()
+  retryDesignRead.value = null
+  retryCheckRead.value = null
+  checkingStrategy.value = false
+}
 
 // History
-const showHistory = ref(false)
 const designHistoryList = ref([])
 const historyLoaded = ref(false)
 const historyLoading = ref(false)
 
-// Clean up all timers when component is destroyed
-onBeforeUnmount(() => {
-  if (designPollTimer) { clearInterval(designPollTimer); designPollTimer = null }
-  if (designTimeoutTimer) { clearTimeout(designTimeoutTimer); designTimeoutTimer = null }
-  clearStrategyTimers()
-})
+onBeforeUnmount(detachTask)
 
 // Restore persisted state
 onMounted(() => {
   const saved = taskStore.getDesignState()
   if (saved) {
-    const task = taskStore.tasks.find((t) => t.type === 'design' && t.status === 'running')
+    const task = taskStore.tasks.find((t) => t.type === 'design' && isActive(t))
     if (task) {
       designStep.value = 'loading'
       designCapital.value = saved.designCapital || 500000
       loadingProgress.value = task.progress || saved.loadingProgress || 0
       activeCoreFeature.value = 'design'
+      observeTask(task.taskId, 'design', true)
     } else if (saved.designStep === 'result' && saved.designResult) {
       designStep.value = 'result'
       designCapital.value = saved.designCapital || 500000
@@ -216,79 +227,27 @@ onMounted(() => {
 })
 
 // Actions
-async function enterDesignMode() {
-  // O11 (round8 §7 + interaction-redesign §2 不变量2): 失败是终态、不入 localStorage——
-  // 进入设计工具时复位失败态（同 tab 失败后再次进入回到 idle，不残留失败卡）。
+function enterDesignMode() {
+  detachTask()
   designFailed.value = ''
-  // C: Clean up stale running tasks — if the backend restarted, in-memory tasks are dead
-  const runningTask = taskStore.tasks.find(t => t.type === 'design' && t.status === 'running')
-  if (runningTask) {
-    const age = Date.now() - (runningTask.createdAt || 0)
-    // If task is > 120s old, check if backend still knows about it
-    if (age > 120000) {
-      try {
-        const taskRes = await portfolioApi.getTask(runningTask.taskId)
-        const backendTask = taskRes.data
-        if (backendTask.status === 'completed') {
-          taskStore.updateTask(runningTask.taskId, { status: 'completed' })
-          if (runningTask.designId) {
-            activeCoreFeature.value = 'design'
-            designStep.value = 'loading'
-            await fetchDesignDetail(runningTask.designId)
-            return
-          }
-        } else if (backendTask.status === 'failed') {
-          taskStore.updateTask(runningTask.taskId, { status: 'failed' })
-          taskStore.removeTask(runningTask.taskId)
-          designStep.value = 'wizard'
-          activeCoreFeature.value = 'design'
-          return
-        }
-      } catch {
-        // Backend doesn't know about this task (404/restart) → clean up
-        if (age > 300000) {
-          taskStore.removeTask(runningTask.taskId)
-        } else {
-          taskStore.updateTask(runningTask.taskId, { status: 'failed', errorMessage: '后端已重启，任务丢失' })
-        }
-        designStep.value = 'wizard'
-        activeCoreFeature.value = 'design'
-        return
-      }
-    }
-  }
-  if (runningTask && runningTask.designId) {
-    activeCoreFeature.value = 'design'
-    designStep.value = 'loading'
-    try {
-      const res = await portfolioApi.getDesign(runningTask.designId)
-      const data = res.data
-      if (data.status === 'completed') {
-        taskStore.updateTask(runningTask.taskId, { status: 'completed' })
-        designResult.value = data
-        designStep.value = 'result'
-        return
-      }
-      if (data.status !== 'running') {
-        taskStore.removeTask(runningTask.taskId)
-        designStep.value = 'wizard'
-        return
-      }
-      return
-    } catch {
-      if (Date.now() - (runningTask.createdAt || 0) > 300000) {
-        taskStore.removeTask(runningTask.taskId)
-        designStep.value = 'wizard'
-      }
-    }
-    return
-  }
   activeCoreFeature.value = 'design'
+  const task = taskStore.tasks.find(t => t.type === 'design' && isActive(t))
+  if (task) {
+    designStep.value = 'loading'
+    designResult.value = null
+    return observeTask(task.taskId, 'design', true)
+  }
   designStep.value = 'wizard'
   designCapital.value = 500000
 }
 
 function enterStrategyMode() {
+  const task = taskStore.tasks.find(t => t.type === 'check' && isActive(t))
+  if (task) {
+    activeCoreFeature.value = 'strategy'
+    strategyResult.value = null
+    return observeTask(task.taskId, 'check', true)
+  }
   strategyResult.value = null
   // R192 (round56 §4.2 方案D): 运行中重复进入不得复位 checkingStrategy——
   // 否则防重入守卫被绕过（modal 重开再点 → 第二个任务）。终态回调统一复位。
@@ -310,17 +269,12 @@ function enterHistoryMode() {
   if (!historyLoaded.value) loadHistoryList()
 }
 
-function clearStrategyTimers() {
-  if (strategyPollTimer) { clearInterval(strategyPollTimer); strategyPollTimer = null }
-  if (strategyTimeoutTimer) { clearTimeout(strategyTimeoutTimer); strategyTimeoutTimer = null }
-}
-
 function exitCoreFeature() {
   // O11 (round8 §7 + interaction-redesign D3/P4): 只持久化可恢复的终态——
   // running（续 loading）与 result；failed 是终态、不持久化（刷新后回到 idle，
   // 不再出现「失败卡刷新后变加载中」的假象）。
   const isFailed = !!designFailed.value
-  if (!isFailed && (designStep.value === 'loading' || designStep.value === 'result')) {
+  if (activeCoreFeature.value === 'design' && !designResult.value?.unsaved && !isFailed && (designStep.value === 'loading' || designStep.value === 'result')) {
     taskStore.persistDesignState({
       designStep: designStep.value,
       designResult: designResult.value,
@@ -330,258 +284,201 @@ function exitCoreFeature() {
       expandedPlan: expandedPlan.value,
     })
   }
-  clearStrategyTimers()
+  detachTask()
   activeCoreFeature.value = null
 }
 
-// O11 (round8 §7 + interaction-redesign D1): 失败卡「重试一次」——复用参数重提交。
-// 失败是终态，点击后重新走 running（新 taskId），可停留查看原因也可直接重试。
-async function retryDesign() {
-  const capital = designCapital.value || 500000
-  designFailed.value = ''
-  await startDesign(capital)
-}
-
-// O11 (round8 §7 + interaction-redesign P3): WS 完成回调与轮询收敛到单一
-// 「derive 完成」——finalizedDesignIds 防重复 finalize（fetchDesignDetail 只调一次）。
-const finalizedDesignIds = new Set()
-
-/**
- * 把本页自己发起的任务在 store 里置为终态。
- *
- * 为什么要本页来收尾（2026-10-05 tasks 162 现场）：`startDesign` 提交后只调
- * `addTask(..., 'running')`，之后完全依赖全局 WS 把状态推到终态。WS 未送达、
- * 或 `fetchAndMergeTasks`（WS 重连 / App 挂载）整表替换成**字符串键** taskId 后，
- * 数字键的 WS 消息匹配不上 → `updateTask` 静默 no-op。本地条目永远 running，
- * 而 `loadHistoryList` 会把 running 的本地条目合成为一条幻影行，与 timeline 里
- * 已完成的 design 行并排 —— 一次设计在任务列表出现两条。
- *
- * 幂等：已是终态则跳过。否则 WS 与轮询都观察到完成时会二次触发全局 toast
- * （第一次因已注册完成回调而不弹，第二次回调已注销就弹了）。
- */
-function markLocalTaskTerminal(taskId, status, extra = {}) {
-  const t = taskStore.getTask(taskId)
-  if (!t) return
-  if (t.status === 'completed' || t.status === 'failed') return
-  taskStore.updateTask(taskId, { status, progress: 100, ...extra })
+function retryDesign() {
+  if (retryDesignRead.value) return retryDesignRead.value()
+  return startDesign(designCapital.value || 500000)
 }
 
 async function startDesign(capital) {
+  detachTask()
+  const version = pageVersion
   designCapital.value = capital
   designStep.value = 'loading'
+  designFailed.value = ''
   designResult.value = null
-  loadingProgress.value = 0
+  reportError.value = ''
+  loadingProgress.value = 10
   loadingText.value = '正在提交任务...'
-
-  async function fetchDesignDetail(designId) {
-    if (!designId) return
-    loadingText.value = '方案已生成，正在加载...'
-    loadingProgress.value = 95
-    const detailRes = await portfolioApi.getDesign(designId)
-    const data = detailRes.data
-    const plans = data.plans || []
-
-    designResult.value = {
-      plans,
-      design_text: data.design_text || '',
-      market_context: data.market_context || {},
-      created_at: data.created_at,
-      report_quality: data.report_quality || 'none',
-    }
-    designStep.value = 'result'
-    loadingProgress.value = 100
-    loadingText.value = '完成！'
-    return data
-  }
-
+  designSelectedLabel.value = String(capital / 10000) + ' 万元'
+  designTaskStage.value = ''
+  designElapsedSec.value = 0
   try {
-    loadingProgress.value = 10
-    loadingText.value = '正在请求 AI 设计方案...'
-    const res = await portfolioApi.designAsync({ capital: capital })
-    const taskData = res.data
-    // F20: 已选标的/维度高亮（发起时记录资本规模）
-    designSelectedLabel.value = `${(capital / 10000).toFixed(0)} 万元`
-    designTaskStage.value = ''
-    designElapsedSec.value = 0
-    taskStore.addTask(taskData.task_id, '智能组合设计', 'design')
-    const storedTask = taskStore.getTask(taskData.task_id)
-    if (storedTask) storedTask.designId = taskData.design_id
-
+    const { data } = await portfolioApi.designAsync({ capital })
+    if (version !== pageVersion) return
+    const task = taskStore.addTask(data.task_id, '智能组合设计', 'design')
+    if (data.design_id) task.designId = data.design_id
     loadingProgress.value = 30
     loadingText.value = 'AI 正在分析全市场数据...'
-
-    // Register WS listener for completion
-    const wsToken = taskStore.registerTaskCompletion(taskData.task_id, async () => {
-      loadingText.value = '方案已生成，正在加载...'
-      loadingProgress.value = 95
-      let did = taskStore.getTask(taskData.task_id)?.designId
-      if (!did) {
-        try {
-          const taskRes = await portfolioApi.getTask(taskData.task_id)
-          did = taskRes?.data?.result?.design_id
-        } catch {}
-      }
-      markLocalTaskTerminal(taskData.task_id, 'completed', { designId: did || null })
-      if (did) {
-        // O11: 幂等——WS 完成与轮询同时到达时只 finalize 一次
-        if (finalizedDesignIds.has(did)) return
-        finalizedDesignIds.add(did)
-        try {
-          await fetchDesignDetail(did)
-          toast('组合方案生成完成！', 'success')
-        } catch {
-          toast('加载设计方案详情失败', 'error')
-          designFailed.value = '加载方案详情失败，请稍后再试'
-        }
-      }
-    })
-
-    // Poll as fallback
-    let pollCount = 0
-    let consecutiveErrors = 0
-    if (designPollTimer) clearInterval(designPollTimer)
-    designPollTimer = setInterval(async () => {
-      pollCount++
-      loadingProgress.value = Math.min(30 + pollCount * 5, 90)
-      loadingText.value = `AI 正在优化组合... (${pollCount * 5}s)`
-      // F20: 已等待秒数 → 超时预估文案
-      designElapsedSec.value = pollCount * 5
-      try {
-        const taskRes = await portfolioApi.getTask(taskData.task_id)
-        const task = taskRes.data
-        consecutiveErrors = 0  // Reset on success
-        // F20: 对齐任务 stage（数据采集→策略计算→LLM 报告→完成）
-        if (task?.stage) designTaskStage.value = task.stage
-        if (task.status === 'completed') {
-          clearInterval(designPollTimer); designPollTimer = null
-          const did = task?.result?.design_id || taskData.design_id
-          markLocalTaskTerminal(taskData.task_id, 'completed', { designId: did || null })
-          if (did) {
-            // O11: 幂等——WS 已 finalize 则轮询跳过（fetchDesignDetail 只调一次）
-            if (finalizedDesignIds.has(did)) return
-            finalizedDesignIds.add(did)
-            await fetchDesignDetail(did)
-            toast('组合方案生成完成！', 'success')
-          }
-        } else if (task.status === 'failed') {
-          clearInterval(designPollTimer); designPollTimer = null
-          markLocalTaskTerminal(taskData.task_id, 'failed')
-          designFailed.value = task.error_message || task.error || '方案生成失败，请稍后重试'
-        }
-      } catch {
-        // Detect backend restart: consecutive errors mean the task is gone
-        consecutiveErrors++
-        if (consecutiveErrors >= 5) {
-          clearInterval(designPollTimer); designPollTimer = null
-          designFailed.value = '后端服务异常，任务可能已丢失'
-        }
-      }
-    }, 5000)
-
-    // Cleanup poll on 180s timeout
-    // O11 (interaction-redesign §5): 180s 推不到 result 转 failed(canRetry)，
-    // 不再「把用户踢回列表」（移除 180s 后 exitCoreFeature 行为）。
-    if (designTimeoutTimer) clearTimeout(designTimeoutTimer)
-    designTimeoutTimer = setTimeout(() => {
-      if (designPollTimer) { clearInterval(designPollTimer); designPollTimer = null }
-      if (designStep.value === 'loading' && !designFailed.value) {
-        designFailed.value = '方案生成时间过长，请重试一次或稍后查看任务列表'
-      }
-    }, 180000)
+    observeTask(data.task_id, 'design')
   } catch (e) {
-    designFailed.value = '提交失败：' + (e?.message || '网络错误')
+    if (version === pageVersion) designFailed.value = '提交失败：' + (e?.message || '网络错误')
   }
 }
 
 async function checkStrategy() {
-  // R192 (round56 §4.2 方案D): 防重入守卫——连击/重复进入只提交一次。
-  // checkingStrategy 由各终态分支（完成/失败/超时/提交异常）复位，enterStrategyMode
-  // 不再复位（运行中重开 modal 再点仍被拦截）；后端 create_task 同参去重为第二道锁。
   if (checkingStrategy.value) return
-  // Clean up any previous strategy timers before starting new one
-  clearStrategyTimers()
-
+  detachTask()
+  const version = pageVersion
   checkingStrategy.value = true
   strategyTaskStatus.value = 'running'
   strategyError.value = ''
   strategyResult.value = null
   try {
-    const res = await portfolioApi.strategyCheck({ portfolio_type: strategyPortfolioType.value || undefined })
-    const taskData = res.data
-    taskStore.addTask(taskData.task_id, '策略检查与分析', 'check')
-
-    // factor-and-strategy-check-review 问题2 R1/R3: 注册 WS 完成回调（与 design 流程对称）。
-    // 旧实现只轮询——WS completed 先到只触发全局 toast，组件 checkingStrategy 仍 true，
-    // 停留在 loading 直到 3s 后轮询 → 用户看到「先提示已完成再停留加载」。
-    taskStore.registerTaskCompletion(taskData.task_id, async () => {
-      try {
-        const detailRes = await portfolioApi.getStrategyCheckResult(taskData.task_id)
-        strategyResult.value = detailRes.data
-        strategyTaskStatus.value = 'completed'
-        strategyProgress.value = 100
-        strategyStage.value = '分析完成'
-        checkingStrategy.value = false
-        toast('策略检查完成', 'success')
-      } catch {
-        strategyError.value = '加载策略检查结果失败'
-        strategyTaskStatus.value = 'failed'
-        checkingStrategy.value = false
-      }
-      clearStrategyTimers()
-    })
-
-    // Poll for completion
-    let pollCount = 0
-    let consecutiveErrors = 0
-    strategyPollTimer = setInterval(async () => {
-      pollCount++
-      try {
-        const taskRes = await portfolioApi.getTask(taskData.task_id)
-        const task = taskRes.data
-        consecutiveErrors = 0  // Reset on success
-        // 从后端读取真实进度和阶段
-        strategyProgress.value = task.progress || Math.min(pollCount * 10, 80)
-        strategyStage.value = task.stage || ''
-        if (task.status === 'completed') {
-          clearStrategyTimers()
-          const detailRes = await portfolioApi.getStrategyCheckResult(taskData.task_id)
-          strategyResult.value = detailRes.data
-          strategyTaskStatus.value = 'completed'
-          strategyProgress.value = 100
-          strategyStage.value = '分析完成'
-          checkingStrategy.value = false
-          toast('策略检查完成', 'success')
-        } else if (task.status === 'failed') {
-          clearStrategyTimers()
-          strategyError.value = task.error_message || task.error || '策略检查失败'
-          strategyTaskStatus.value = 'failed'
-          checkingStrategy.value = false
-        }
-      } catch {
-        // Detect backend restart: consecutive errors mean the task is gone
-        consecutiveErrors++
-        if (consecutiveErrors >= 5) {
-          clearStrategyTimers()
-          strategyError.value = '后端服务异常，任务可能已丢失'
-          strategyTaskStatus.value = 'failed'
-          checkingStrategy.value = false
-        }
-      }
-    }, 3000)
-
-    strategyTimeoutTimer = setTimeout(() => {
-      clearStrategyTimers()
-      if (checkingStrategy.value) {
-        strategyError.value = '策略检查超时，请稍后查看历史记录'
-        strategyTaskStatus.value = 'failed'
-        checkingStrategy.value = false
-      }
-    }, 120000)
+    const { data } = await portfolioApi.strategyCheck({ portfolio_type: strategyPortfolioType.value || undefined })
+    if (version !== pageVersion) return
+    taskStore.addTask(data.task_id, '策略检查与分析', 'check')
+    observeTask(data.task_id, 'check')
   } catch (e) {
+    if (version !== pageVersion) return
     strategyError.value = '提交失败：' + (e?.message || '网络错误')
     strategyTaskStatus.value = 'failed'
     checkingStrategy.value = false
   }
+}
+
+async function fetchDesignDetail(taskId, task) {
+  let result = task.result
+  let id = task.designId || task.recordId || result?.design_id
+  if (!id && !(task.status === 'completed_with_errors' && result?.strategies?.length)) {
+    const { data } = await portfolioApi.getTask(taskId)
+    result = data.result
+    id = result?.design_id || data.record_id || taskStore.getTask(taskId)?.designId
+    if (id) taskStore.updateTask(taskId, { designId: id, recordId: id })
+  }
+  if (id) {
+    const { data } = await portfolioApi.getDesign(id)
+    if (!data?.plans?.length) throw new Error('方案为空')
+    return data
+  }
+  if (task.status !== 'completed_with_errors' || !result?.strategies?.length) throw new Error('方案记录缺失')
+  return {
+    unsaved: true, report_quality: 'partial', market_context: result.market_context,
+    design_text: '方案未保存，完整报告不可用。',
+    plans: result.strategies.map(s => ({
+      ...s, style: s.label || s.profile_name,
+      allocations: (s.etfs || []).map(e => ({ ...e, target_weight: e.weight })),
+    })),
+  }
+}
+
+// WS 与轮询共享一次订阅。执行终态只消费一次，详情失败只重读，不重提。
+function observeTask(taskId, type, resume = false) {
+  stopWaiting?.()
+  const version = ++pageVersion
+  const design = type === 'design'
+  const existing = taskStore.getTask(taskId)
+  // WS may have completed before the submit request returned and already notified the user.
+  const alreadyNotified = existing && !isActive(existing)
+  const retry = design ? retryDesignRead : retryCheckRead
+  const error = design ? designFailed : strategyError
+  const interval = design ? 5000 : 3000
+  const started = Date.now()
+  let timer, deadline, unsubscribe, errors = 0
+  const waiting = () => stopWaiting === stop
+  function stop() {
+    clearTimeout(timer)
+    clearTimeout(deadline)
+    if (typeof unsubscribe === 'function') unsubscribe()
+    stopWaiting = null
+  }
+  function pause(reason) {
+    stop()
+    checkingStrategy.value = false
+    error.value = reason
+    retry.value = () => observeTask(taskId, type, true)
+  }
+  async function readResult(task) {
+    if (version !== pageVersion) return
+    error.value = ''
+    retry.value = null
+    if (design) {
+      loadingText.value = '方案已生成，正在加载...'
+      loadingProgress.value = 95
+    } else checkingStrategy.value = true
+    try {
+      if (design) {
+        const data = await fetchDesignDetail(taskId, task)
+        if (version !== pageVersion) return
+        designResult.value = data
+        designStep.value = 'result'
+        loadingProgress.value = 100
+        if (!alreadyNotified && task.status === 'completed') toast('组合方案生成完成！', 'success')
+      } else {
+        const { data } = await portfolioApi.getStrategyCheckResult(taskId)
+        if (version !== pageVersion) return
+        if (data?.status !== 'completed') throw new Error(data?.error_message || '尚未完成')
+        strategyResult.value = data
+        strategyProgress.value = 100
+        strategyStage.value = '分析完成'
+        if (!alreadyNotified) toast('策略检查完成', 'success')
+      }
+    } catch {
+      if (version !== pageVersion) return
+      error.value = design ? '加载方案详情失败，请重试读取' : '加载策略检查结果失败'
+      retry.value = () => readResult(task)
+    } finally {
+      if (version === pageVersion) checkingStrategy.value = false
+    }
+  }
+  function finish(task) {
+    if (!waiting()) return
+    stop()
+    const local = taskStore.getTask(taskId)
+    if (local && isActive(local)) taskStore.updateTask(taskId, { status: task.status })
+    if (!design) strategyTaskStatus.value = task.status
+    if (task.status === 'failed' || (!design && task.status !== 'completed')) {
+      error.value = task.errorMessage || task.stage || (design ? '方案生成失败，请稍后重试' : '策略检查失败')
+      checkingStrategy.value = false
+      return
+    }
+    return readResult(task)
+  }
+  async function poll() {
+    try {
+      const { data } = await portfolioApi.getTask(taskId)
+      if (!waiting()) return
+      errors = 0
+      const patch = { status: data.status, progress: data.progress, stage: data.stage }
+      if (data.error_message || data.error) patch.errorMessage = data.error_message || data.error
+      if (data.record_id) patch.recordId = data.record_id
+      if (design && (data.result?.design_id || data.record_id)) patch.designId = data.result?.design_id || data.record_id
+      if (data.result && !isActive(data)) patch.result = data.result
+      taskStore.updateTask(taskId, patch)
+      if (!waiting()) return
+      if (!isActive(data)) return finish(taskStore.getTask(taskId) || patch)
+      if (design) {
+        designTaskStage.value = data.stage || ''
+        designElapsedSec.value = Math.floor((Date.now() - started) / 1000)
+        loadingProgress.value = data.progress ?? loadingProgress.value
+      } else {
+        strategyProgress.value = data.progress ?? strategyProgress.value
+        strategyStage.value = data.stage || ''
+      }
+    } catch (e) {
+      if (!waiting()) return
+      if (e.response?.status === 404) return pause('找不到任务记录，请检查任务列表')
+      if ((resume && !timer) || ++errors >= 5) return pause('后端服务异常，暂时无法查询任务进度')
+    }
+    timer = setTimeout(poll, interval)
+  }
+  error.value = ''
+  retry.value = null
+  if (!design) {
+    checkingStrategy.value = true
+    strategyTaskStatus.value = 'running'
+    strategyProgress.value = 0
+    strategyStage.value = ''
+  }
+  stopWaiting = stop
+  if (alreadyNotified) return finish(existing)
+  unsubscribe = taskStore.registerTaskCompletion(taskId, finish)
+  deadline = setTimeout(() => pause('等待时间较长，任务仍可能在运行，可重新查询'), 180000)
+  if (resume) return poll()
+  timer = setTimeout(poll, interval)
 }
 
 async function loadHistoryList() {
@@ -599,10 +496,10 @@ async function loadHistoryList() {
     // ② 合成条目 _type 用 task 真实类型
     // ③ 去重：timeline items 已含同一 task 的（task_id 相同）→ 不重复合成，
     //    消除「一个运行中任务双显示」
-    const timelineTaskIds = new Set(items.filter(it => it.task_id).map(it => it.task_id))
+    const timelineTaskIds = new Set(items.filter(it => it.task_id).map(it => String(it.task_id)))
     const runningTasks = taskStore.tasks
-        .filter(t => (t.type === 'design' || t.type === 'check') && t.status === 'running'
-                     && !(t.taskId && timelineTaskIds.has(t.taskId)))
+        .filter(t => (t.type === 'design' || t.type === 'check') && isActive(t)
+                     && !(t.taskId && timelineTaskIds.has(String(t.taskId))))
         .map(t => ({
             id: t.taskId || null, _type: t.type === 'check' ? 'check' : 'design', status: 'running',
             created_at: t.createdAt || new Date().toISOString(),
@@ -612,7 +509,7 @@ async function loadHistoryList() {
 
     designHistoryList.value = [...runningTasks, ...items].sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
     historyLoaded.value = true
-  } catch (e) {
+  } catch {
     toast('加载历史记录失败，请检查后端连接', 'error')
   } finally {
     historyLoading.value = false
@@ -673,7 +570,7 @@ async function onHistorySelect(id, item) {
     designStep.value = 'result'
     designTab.value = 'cards'
     activeCoreFeature.value = 'design'
-  } catch (e) {
+  } catch {
     toast('加载方案详情失败', 'error')
   }
 }

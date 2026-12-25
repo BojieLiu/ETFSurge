@@ -31,6 +31,23 @@ describe('taskStore', () => {
     expect(store.activeTaskId).toBeNull()
   })
 
+  it('R233 reconnect snapshots cannot reopen a terminal task or issue another completion', async () => {
+    const store = useTaskStore()
+    store.addTask(7)
+    const done = vi.fn()
+    store.registerTaskCompletion('7', done)
+    mockListTasks.mockResolvedValueOnce({ data: [{ task_id: 7, type: 'design', status: 'completed_with_errors', record_id: 71 }] })
+    await store.fetchAndMergeTasks()
+    expect(done).toHaveBeenCalledWith(expect.objectContaining({ designId: 71, status: 'completed_with_errors' }))
+    mockListTasks.mockResolvedValueOnce({ data: [{ task_id: 7, type: 'design', status: 'running' }] })
+    await store.fetchAndMergeTasks()
+    store.addTask(7)
+    expect(store.getTask(7).status).toBe('completed_with_errors')
+    expect(done).toHaveBeenCalledTimes(1)
+    store.clearAllCompleted()
+    expect(store.getTask(7)).toBeNull()
+  })
+
   it('should have running task after addTask', () => {
     const store = useTaskStore()
     store.addTask('test-task-001')

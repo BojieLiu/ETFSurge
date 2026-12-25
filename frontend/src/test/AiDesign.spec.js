@@ -79,8 +79,9 @@ vi.mock('../stores/toast', () => {
   return { useToastStore: () => t }
 })
 
+const realTask = vi.hoisted(() => ({ current: null }))
 vi.mock('../stores/task', () => ({
-  useTaskStore: () => ({
+  useTaskStore: () => realTask.current || ({
     tasks: mockTasks,
     get hasRunningTask() { return mockTasks.some(t => t.status === 'running') },
     get activeTaskId() {
@@ -627,7 +628,14 @@ describe('AiDesign — 路由重挂载状态复位 (B7，替代 O15)', () => {
     const wrapper = mount(AiDesign, {})
     await flushPromises()
 
-    await wrapper.vm.applyPlan({ style: 'balanced', allocations: [{ symbol: '510300', target_weight: 1 }] })
+    await wrapper.vm.applyPlan({ style: 'balanced', allocations: [
+      { symbol: '510300', target_weight: 0.0786 },
+      { symbol: '159995', target_weight: 0 },
+      { symbol: 'CASH', target_weight: 0.9214 },
+    ] })
+    expect(api.portfolioApi.applyPortfolioDesign).toHaveBeenCalledWith({
+      portfolio_type: 'on_exchange', symbols: ['510300', '159995'], weights: { '510300': 0.0786, '159995': 0 },
+    })
     expect(storeFetchEtfs).toHaveBeenCalledTimes(3) // 无参 + on_exchange + off_exchange
     wrapper.unmount()
   })
@@ -699,12 +707,166 @@ describe('AiDesign — 任务状态机 (O11)', () => {
     expect(persistMock).toHaveBeenCalled()
   })
 
-  it('O11: WS 完成与轮询幂等——finalizedDesignIds 防重复 finalize', async () => {
-    // 源码级断言：WS 回调与轮询 completed 分支都有 finalizedDesignIds.has(did) 守卫
-    // （fetchDesignDetail 只调一次——interaction-redesign P3 验收③）
-    const src = AiDesign.__script?.content
-      || require('fs').readFileSync(require.resolve('../views/AiDesign.vue'), 'utf-8')
-    expect(src).toContain('finalizedDesignIds.has(did)')
-    expect(src).toContain('finalizedDesignIds.add(did)')
+})
+
+describe('R233 — task completion with real Pinia store', () => {
+  let store, api, page
+  beforeEach(async () => {
+    vi.useFakeTimers()
+    setActivePinia(createPinia())
+    store = (await vi.importActual('../stores/task')).useTaskStore()
+    realTask.current = store
+    api = (await import('../api')).portfolioApi
+    api.strategyCheck.mockResolvedValue({ data: { task_id: 42 } })
+    page = mount(AiDesign)
+  })
+  afterEach(() => {
+    page.unmount()
+    realTask.current = null
+    vi.useRealTimers()
+  })
+  async function startCheck() {
+    page.vm.selectStrategyType('on_exchange')
+    await flushPromises()
+  }
+
+  it('WS failed does not read successful result or let late running reopen', async () => {
+    await startCheck()
+    store.updateTask(42, { status: 'failed', errorMessage: '持仓为空' })
+    store.updateTask('42', { status: 'running' })
+    await flushPromises()
+    expect(api.getStrategyCheckResult).not.toHaveBeenCalled()
+    expect(page.vm.strategyError).toContain('持仓为空')
+    expect(store.getTask(42).status).toBe('failed')
+  })
+
+  it('poll in flight and duplicate WS deliver one success with late ID', async () => {
+    let resolve
+    api.getTask.mockReturnValueOnce(new Promise(r => { resolve = r }))
+    api.getStrategyCheckResult.mockResolvedValueOnce({ data: { status: 'completed', summary: '正常' } })
+    await startCheck()
+    await vi.advanceTimersByTimeAsync(7000)
+    expect(api.getTask).toHaveBeenCalledTimes(1)
+    store.updateTask(42, { status: 'completed' })
+    store.updateTask('42', { status: 'completed', recordId: 81 })
+    resolve({ data: { status: 'completed' } })
+    await flushPromises()
+    expect(store.getTask(42).recordId).toBe(81)
+    expect(api.getStrategyCheckResult).toHaveBeenCalledTimes(1)
+    expect(page.vm.strategyResult.summary).toBe('正常')
+    expect(toastShow).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps completed on detail failure and retries without another POST', async () => {
+    await startCheck()
+    api.getStrategyCheckResult.mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce({ data: { status: 'completed', summary: '已恢复' } })
+    store.updateTask(42, { status: 'completed' })
+    await flushPromises()
+    expect(store.getTask(42).status).toBe('completed')
+    await page.get('[data-testid="retry-check-result"]').trigger('click')
+    await flushPromises()
+    expect(api.strategyCheck).toHaveBeenCalledTimes(1)
+    expect(page.vm.strategyResult.summary).toBe('已恢复')
+  })
+
+  it('rejects HTTP 200 status-only responses', async () => {
+    await startCheck()
+    api.getStrategyCheckResult.mockResolvedValueOnce({ data: { status: 'failed', error_message: '读取失败' } })
+    store.updateTask(42, { status: 'completed' })
+    await flushPromises()
+    expect(page.vm.strategyResult).toBeNull()
+    expect(page.vm.strategyError).toBeTruthy()
+    expect(toastShow).not.toHaveBeenCalledWith(expect.anything(), 'success')
+  })
+
+  it('waits past 120 seconds and detaches cleanly without failing the task', async () => {
+    await startCheck()
+    await vi.advanceTimersByTimeAsync(121000)
+    expect(page.vm.checkingStrategy).toBe(true)
+    page.vm.exitCoreFeature()
+    store.updateTask(42, { status: 'completed' })
+    await flushPromises()
+    expect(api.getStrategyCheckResult).not.toHaveBeenCalled()
+  })
+
+  it('does not persist a failed task on a local wait timeout', async () => {
+    await startCheck()
+    await vi.advanceTimersByTimeAsync(181000)
+    expect(page.vm.strategyError).toContain('仍可能在运行')
+    expect(store.getTask(42).status).toBe('running')
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('ignores late detail from a closed task', async () => {
+    let resolve
+    api.getStrategyCheckResult.mockReturnValueOnce(new Promise(r => { resolve = r }))
+    await startCheck()
+    store.updateTask(42, { status: 'completed' })
+    page.vm.exitCoreFeature()
+    resolve({ data: { status: 'completed', summary: '旧结果' } })
+    await flushPromises()
+    expect(page.vm.strategyResult).toBeNull()
+    expect(toastShow).not.toHaveBeenCalled()
+  })
+
+  it.each([[404, '找不到任务记录'], [503, '后端服务异常']])('preserves the local task on recovery error %i', async (status, msg) => {
+    store.addTask(55).createdAt = Date.now() - 310000
+    api.getTask.mockRejectedValueOnce({ response: { status } })
+    await page.vm.enterDesignMode()
+    expect(page.vm.designFailed).toContain(msg)
+    expect(store.getTask(55).status).toBe('running')
+  })
+
+  it('restores an old task via shared detail loader and retries only GET', async () => {
+    store.addTask(88).createdAt = Date.now() - 125000
+    store.updateTask(88, { designId: 33 })
+    api.getTask.mockResolvedValueOnce({ data: { status: 'completed', result: { design_id: 33 } } })
+    api.getDesign.mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ data: { plans: [{ style: '平衡' }] } })
+    await page.vm.enterDesignMode()
+    await flushPromises()
+    expect(store.getTask(88).status).toBe('completed')
+    expect(page.vm.designFailed).toContain('详情')
+    await page.vm.retryDesign()
+    await flushPromises()
+    expect(api.designAsync).not.toHaveBeenCalled()
+    expect(page.vm.designResult.plans[0].style).toBe('平衡')
+  })
+
+  it('shows unsaved plans without reading null ID', async () => {
+    await page.vm.enterDesignMode()
+    await page.vm.startDesign(100000)
+    store.updateTask(123, { status: 'completed_with_errors', result: {
+      strategies: [{ label: '平衡', etfs: [{ symbol: '510300', weight: 0.0786 }] }],
+    } })
+    await flushPromises()
+    expect(api.getDesign).not.toHaveBeenCalled()
+    expect(page.vm.designResult.plans[0].allocations[0].target_weight).toBe(0.0786)
+    expect(page.text()).toContain('未保存')
+  })
+
+  it('waits for terminal after quick_ready, loads a saved degraded result only once', async () => {
+    await page.vm.startDesign(100000)
+    store.updateTask(123, { status: 'quick_ready' })
+    expect(api.getDesign).not.toHaveBeenCalled()
+    api.getDesign.mockResolvedValueOnce({ data: { plans: [{ style: '防御' }], report_quality: 'partial' } })
+    store.updateTask(123, { status: 'completed_with_errors', designId: 76 })
+    store.updateTask(123, { status: 'completed_with_errors', designId: 76 })
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(api.getDesign).toHaveBeenCalledTimes(1)
+    expect(api.getDesign).toHaveBeenCalledWith(76)
+    expect(page.vm.designResult.report_quality).toBe('partial')
+  })
+
+  it('WS before POST response does not reopen the completed task or show success twice', async () => {
+    store.addTask(123)
+    store.updateTask(123, { status: 'completed', designId: 44 })
+    api.getDesign.mockResolvedValueOnce({ data: { plans: [{ style: '防御' }] } })
+    await page.vm.startDesign(100000)
+    await flushPromises()
+    expect(store.getTask(123).status).toBe('completed')
+    expect(api.getDesign).toHaveBeenCalledWith(44)
+    expect(toastShow).toHaveBeenCalledTimes(1)
   })
 })

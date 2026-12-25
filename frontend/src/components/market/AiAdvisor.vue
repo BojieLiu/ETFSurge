@@ -232,7 +232,6 @@ watch(() => props.marketTab, () => {
 .progress-fill { width: 40%; height: 100%; background: var(--color-primary); border-radius: 999px; margin-left: -40%; animation: progress-indeterminate 1.1s ease-in-out infinite; }
 .progress-text { font-size: var(--font-size-sm); color: var(--color-text-secondary); white-space: nowrap; }
 @keyframes progress-indeterminate { 0% { margin-left: -40%; } 100% { margin-left: 100%; } }
-.response { margin-top: var(--space-4); line-height: 1.8; }
 .hint { margin-top: var(--space-4); padding: var(--space-4); text-align: center; color: var(--color-text-secondary); font-size: var(--font-size-sm); }
 
 /* ── round53 §9: 多轮对话气泡 ── */
@@ -270,7 +269,7 @@ watch(() => props.marketTab, () => {
 }
 .chat-bubble.streaming { opacity: 0.85; }
 /* ── 气泡内 markdown 子元素排版（round53 §9 复盘）──
-   全局 markdown 样式（theme.css）只覆盖 .result/.response/.report/.markdown-body，
+   全局 markdown 样式（theme.css）只覆盖 .result/.report/.markdown-body，
    chat 气泡（.chat-bubble）不在清单 → LLM 输出的 table、标题、列表、代码块裸奔：
    表格无边框撑爆气泡、标题突兀、段距过大、气泡底部大空隙。
    v-html 注入的 DOM 无 scoped 属性，必须 :deep() 穿透；紧凑参数适配 sm 字号气泡。 */

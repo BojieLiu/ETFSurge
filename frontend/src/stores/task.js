@@ -3,6 +3,8 @@ import { ref, computed } from 'vue'
 import { useToastStore } from './toast'
 import { logger } from '../utils/logger'
 
+const terminal = status => ['completed', 'completed_with_errors', 'failed'].includes(status)
+
 // designState 仍用 localStorage 持久化（导航恢复用），但任务状态走后端 API
 const LS_DESIGN_KEY = 'etf_surge_design'
 
@@ -20,7 +22,6 @@ export const useTaskStore = defineStore('task', () => {
   // ── 后端 API 装载（分页）────────────────────────────────
   const PAGE_SIZE = 10
   let _fetchPromise = null
-  let _pageTotal = 0
   const taskHasMore = ref(false)
 
   function _normalizeTask(rt) {
@@ -31,7 +32,7 @@ export const useTaskStore = defineStore('task', () => {
       status: rt.status || 'pending',
       progress: rt.progress || 0,
       label: rt.label || _defaultLabel(rt.task_type || rt.type),
-      designId: rt.result?.design_id || rt.design_id || null,
+      designId: rt.result?.design_id || rt.design_id || ((rt.type || rt.task_type) === 'design' ? rt.record_id : null),
       // Z27: recordId — design 任务与 design_id 同值；check 任务取 record_id（可关联 strategy-checks/{id}）
       recordId: rt.record_id || (rt.type === 'design' ? (rt.result?.design_id || rt.design_id || null) : null) || null,
       errorMessage: rt.error_message || rt.error || null,
@@ -54,9 +55,23 @@ export const useTaskStore = defineStore('task', () => {
         const { portfolioApi } = await import('../api')
         const res = await portfolioApi.listTasks(PAGE_SIZE, 0)
         const remoteTasks = res.data || []
-        tasks.value = remoteTasks.map(_normalizeTask)
+        // A reconnect snapshot may predate an in-flight WS completion.
+        const refreshed = remoteTasks.map(_normalizeTask)
+        const pending = tasks.value.filter(t => _completionCallbacks[t.taskId] &&
+          !refreshed.some(r => r.taskId === _tid(t.taskId)))
+        tasks.value = [...pending, ...refreshed.map(t => {
+          const local = getTask(t.taskId)
+          if (!local) return t
+          if (terminal(local.status)) {
+            return { ...local, designId: local.designId || t.designId, recordId: local.recordId || t.recordId }
+          }
+          if (terminal(t.status) && _completionCallbacks[t.taskId]) {
+            updateTask(t.taskId, t)
+            return local
+          }
+          return t
+        })]
         taskHasMore.value = remoteTasks.length >= PAGE_SIZE
-        _pageTotal = remoteTasks.length
       } catch (e) {
         logger.warn('[taskStore] fetch tasks failed:', e)
       }
@@ -71,7 +86,6 @@ export const useTaskStore = defineStore('task', () => {
     const more = (res.data || []).map(_normalizeTask)
     tasks.value.push(...more)
     taskHasMore.value = more.length >= PAGE_SIZE
-    _pageTotal += more.length
   }
 
   /**
@@ -94,14 +108,17 @@ export const useTaskStore = defineStore('task', () => {
 
   function registerTaskCompletion(taskId, callback) {
     if (typeof callback === 'function') {
-      _completionCallbacks[_tid(taskId)] = callback
+      const key = _tid(taskId)
+      _completionCallbacks[key] = callback
+      return () => {
+        if (_completionCallbacks[key] === callback) delete _completionCallbacks[key]
+      }
     }
   }
 
   function addTask(taskId, label = '智能组合设计', taskType = 'design') {
     const existing = getTask(taskId)
     if (existing) {
-      existing.status = 'running'
       existing.progress = existing.progress || 0
       existing.label = label
       return existing
@@ -118,29 +135,35 @@ export const useTaskStore = defineStore('task', () => {
     return getTask(taskId)
   }
 
+  // Return true if completion is handled locally or this is a duplicated terminal frame.
   function updateTask(taskId, changes = {}) {
     const task = getTask(taskId)
     if (!task) return
+    if (terminal(task.status)) {
+      // A second terminal frame may carry the first durable ID.
+      if (changes.recordId) task.recordId = changes.recordId
+      if (changes.designId) task.designId = changes.designId
+      return true
+    }
     Object.assign(task, changes)
+    if (!terminal(changes.status)) return
 
     // Side effects on terminal transitions
     const toast = useToastStore()
     const key = _tid(taskId)
 
     // Invoke completion callback for any terminal state
-    const hasCb = !!_completionCallbacks[key]
-    if (changes.status === 'completed' || changes.status === 'failed') {
-      const cb = _completionCallbacks[key]
-      if (cb) {
-        try { cb({ taskId: key, ...changes }) } catch (e) { logger.warn('[taskStore] completion callback error:', e) }
-        delete _completionCallbacks[key]
-      }
+    const cb = _completionCallbacks[key]
+    if (cb) {
+      delete _completionCallbacks[key]
+      try { cb(task) } catch (e) { logger.warn('[taskStore] completion callback error:', e) }
+      return true
     }
 
     // factor-and-strategy-check-review 问题2 R2: 组件已注册完成回调（自管 toast 与
     // 结果页状态）时，全局「已完成」toast 不再立即弹——旧行为 WS completed 先到只
     // 触发全局 toast、组件仍停留 loading（「先提示完成再停留加载」）。
-    if (changes.status === 'completed' && !hasCb) {
+    if (changes.status === 'completed') {
       const msg = task.type === 'check'
         ? '策略检查已完成'
         : '组合方案已生成，点击查看'
@@ -157,20 +180,21 @@ export const useTaskStore = defineStore('task', () => {
 
   function removeTask(taskId) {
     const key = _tid(taskId)
+    delete _completionCallbacks[key]
     tasks.value = tasks.value.filter((t) => _tid(t.taskId) !== key)
   }
 
   function clearCompleted(delay = 5000) {
     setTimeout(() => {
       tasks.value = tasks.value.filter(
-        (t) => t.status !== 'completed' && t.status !== 'failed'
+        (t) => !terminal(t.status)
       )
     }, delay)
   }
 
   function clearAllCompleted() {
     // 立即清除所有已完成/失败任务，用于手动「清除历史」
-    tasks.value = tasks.value.filter(t => t.status !== 'completed' && t.status !== 'failed')
+    tasks.value = tasks.value.filter(t => !terminal(t.status))
   }
 
   // ── Computed: active task detection ────────────────────────────

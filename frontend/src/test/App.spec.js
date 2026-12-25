@@ -130,6 +130,8 @@ describe('App.vue', () => {
       expect(ws).toBeTruthy()
 
       // check 任务完成消息：task_type='check' + record_id=97
+      const records = []
+      useTaskStore().registerTaskCompletion('9', task => records.push(task.recordId))
       ws.onmessage({
         data: JSON.stringify({
           type: 'task_update',
@@ -149,6 +151,7 @@ describe('App.vue', () => {
       expect(t.label).toBe('策略检查与分析')
       expect(t.status).toBe('completed')
       expect(t.recordId).toBe(97)
+      expect(records).toEqual([97])
     } finally {
       window.WebSocket = origWS
     }

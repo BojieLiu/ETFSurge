@@ -2,11 +2,11 @@
   <div class="panel-body design-loading">
     <div v-if="failed" class="feature-card loading-card error">
       <div class="error-icon">❌</div>
-      <h3 class="loading-title">生成失败</h3>
+      <h3 class="loading-title">{{ readError ? '暂时无法读取结果' : '生成失败' }}</h3>
       <p class="loading-text">{{ failed }}</p>
       <!-- O11 (round8 §7 + interaction-redesign D1): 失败是终态、可停留查看原因，
            一键「重试一次」（复用参数重提交）或「返回」退出；移除假承诺「3 秒后返回」。 -->
-      <p class="loading-hint">可重试一次，或返回后重新发起设计</p>
+      <p class="loading-hint">{{ readError ? '重试只重新查询，不会重复提交任务' : '可重试一次，或返回后重新发起设计' }}</p>
       <div class="panel-footer" style="margin-top:20px;text-align:center;display:flex;gap:12px;justify-content:center">
         <AppButton variant="primary" size="sm" @click="$emit('retry')">&#8635; 重试一次</AppButton>
         <AppButton variant="ghost" size="sm" @click="$emit('cancel')">&#8592; 返回</AppButton>
@@ -63,6 +63,7 @@ const props = defineProps({
   progress: { type: Number, default: 0 },
   stepLabel: { type: String, default: '正在采集数据...' },
   failed: { type: String, default: '' },
+  readError: { type: Boolean, default: false },
   // F20 (round6 §16.8): 后端任务 stage 对齐（数据采集→策略计算→LLM 报告→完成）
   taskStage: { type: String, default: '' },
   // F20: 已选标的/维度标签

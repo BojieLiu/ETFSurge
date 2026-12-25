@@ -409,6 +409,12 @@ GET /api/v1/portfolio/strategy-checks/{id}
 
 ---
 
+### Round64 · 终态消费 / Terminal delivery
+
+- WS 和轮询按同一 task_id 合并。quick_ready 仍在运行，completed、completed_with_errors 和 failed 只处理一次，后到的关联 ID 可补齐。Late IDs enrich a terminal task without reopening it.
+- 设计异常完成且有 design_id 时展示已保存方案及降级状态。无 ID 时显示任务 result.strategies 并注明未保存，禁止请求空 ID。Unsaved strategies remain viewable.
+- 检查详情仅在 status=completed 时显示成功。等待超时与详情请求失败均不得将任务改写为 failed。Retrying a read never resubmits a job.
+
 ## Frontend-Backend Checklist
 
 > Z27（任务持久化重构，2026-07-31）新增项：任务生命周期落 DB（`TaskRecord` 表），

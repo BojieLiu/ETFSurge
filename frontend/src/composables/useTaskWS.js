@@ -75,8 +75,7 @@ export function useTaskWS() {
 
         // 节流：仅 progress 变化时限制频率
         const now = Date.now()
-        if (msg.status === 'running' && now - lastProgressTime < PROGRESS_THROTTLE_MS) {
-          // 跳过这次 progress 更新，但仍处理非 progress 字段
+        if (msg.status === 'running' && !msg.record_id && !msg.design_id && now - lastProgressTime < PROGRESS_THROTTLE_MS) {
           return
         }
         lastProgressTime = now
@@ -85,24 +84,27 @@ export function useTaskWS() {
           status: msg.status,
           progress: typeof msg.progress === 'number' ? msg.progress : 0,
         }
-        taskStore.updateTask(taskId, patch)
-        // Backend _notify carries design_id on completed — fetch it directly.
-        // Z27: 同时处理 record_id（check 任务无 design_id，只有 record_id）
-        if (msg.record_id || msg.design_id) {
-          taskStore.updateTask(taskId, {
-            recordId: msg.record_id || msg.design_id,
-            ...(msg.design_id ? { designId: msg.design_id } : {}),
-          })
-        } else if (msg.status === 'completed' || msg.status === 'completed_with_errors') {
+        // Publish the ID before invoking a completion callback, even for quick_ready.
+        const type = taskStore.getTask(taskId)?.type
+        if (msg.record_id || msg.design_id) patch.recordId = msg.record_id || msg.design_id
+        if (type === 'design' && patch.recordId) patch.designId = msg.design_id || patch.recordId
+        if (msg.error_message) patch.errorMessage = msg.error_message
+        if (msg.stage) patch.stage = msg.stage
+        if (msg.status === 'completed_with_errors' && msg.strategies) patch.result = { strategies: msg.strategies }
+        const handled = taskStore.updateTask(taskId, patch)
+        if (!handled && !patch.recordId && (msg.status === 'completed' || msg.status === 'completed_with_errors')) {
           // fallback
           import('../api').then(({ portfolioApi }) => {
             portfolioApi.getTask(taskId).then((res) => {
               const did = res?.data?.result?.design_id
-              if (did) taskStore.updateTask(taskId, { designId: did })
+              const recordId = res?.data?.record_id || did
+              if (recordId) taskStore.updateTask(taskId, {
+                recordId, ...(type === 'design' ? { designId: did || recordId } : {}),
+              })
             }).catch(() => {})
           })
         }
-      } catch (e) {
+      } catch {
         // ignore malformed messages
       }
     }
