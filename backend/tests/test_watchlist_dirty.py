@@ -498,3 +498,27 @@ class TestSearchIndicesMarketFilter:
         assert len(result) == 1
         assert result[0]["market"] == "HK"
         assert "market = :market_1" in sess._sql or "market = :" in sess._sql or "='HK'" in sess._sql
+
+async def test_active_watchlist_routes_round_trip_without_legacy_service(async_client, wl_db):
+    from sqlalchemy import select
+    from app.models.search import Watchlist
+
+    url = "/api/v1/market/watchlist"
+    cn = {"symbol": "sh510300", "asset_type": "A", "name": "沪深300"}
+    us = {"symbol": "SHOP", "asset_type": "US", "name": "Shopify"}
+    with patch("app.services.market_data_hub.market_data_hub.get_asset_realtime",
+               new_callable=AsyncMock) as quote:
+        first = (await async_client.post(url, json=cn)).json()
+        second = (await async_client.post(url, json=us)).json()
+        assert (first["symbol"], second["symbol"]) == ("510300", "SHOP")
+        assert (await async_client.post(url, json=cn)).status_code == 409
+        quote.assert_not_awaited()
+    item = f"{url}/{first['id']}"
+    change = await async_client.put(item, json={"notes": "updated", "asset_type": "HK"})
+    assert (change.json()["notes"], change.json()["asset_type"]) == ("updated", "HK")
+    assert (await async_client.delete(item)).status_code == 204
+    assert (await async_client.delete(item)).status_code == 404
+    removed = await async_client.request("DELETE", url, json=[first["id"], second["id"]])
+    assert removed.json() == {"deleted": 1}
+    async with wl_db() as session:
+        assert (await session.scalars(select(Watchlist))).all() == []
