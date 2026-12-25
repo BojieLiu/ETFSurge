@@ -53,15 +53,6 @@ export function chartColor(name) {
 }
 
 /**
- * Resolve chart palette color by index
- * @param {number} index — 0-based index into CHART_COLORS
- * @returns {string} hex color
- */
-export function getChartColor(index) {
-  return CHART_COLORS[index % CHART_COLORS.length]
-}
-
-/**
  * Get histogram bar color based on value sign
  * @param {number} value — MACD histogram value
  * @returns {string} hex color

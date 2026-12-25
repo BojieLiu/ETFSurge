@@ -244,8 +244,6 @@ def fetch_concept_sectors(limit: int = 150) -> list[dict[str, Any]]:
         return lv.sector_em("concept")
     def _ak():
         return _ak_concept_sectors()
-    def _ak_v2():
-        return _ak_concept_sectors_v2()
 
     key = "concept_sectors"
     # Try three sources in order: levistock → akshare spot → akshare name (full list)

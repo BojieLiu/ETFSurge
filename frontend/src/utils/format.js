@@ -25,15 +25,6 @@ export function formatChange(pct, isAmount = false) {
   return `${sign}${v.toFixed(2)}${isAmount ? '' : '%'}`
 }
 
-/** 货币/成交额缩写：亿/万（>=1e8 → x.xx 亿，>=1e4 → x.xx 万）。 */
-export function formatAmount(v) {
-  if (v == null || Number.isNaN(Number(v))) return '—'
-  const n = Number(v)
-  if (Math.abs(n) >= 1e8) return `${(n / 1e8).toFixed(2)} 亿`
-  if (Math.abs(n) >= 1e4) return `${(n / 1e4).toFixed(2)} 万`
-  return formatNum(n, 0)
-}
-
 /** 带 +/- 符号的百分比（如 +1.23% / -0.5%）。 */
 export function signedPct(pct, digits = 2) {
   if (pct == null || Number.isNaN(Number(pct))) return '—'
