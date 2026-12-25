@@ -1846,35 +1846,6 @@ def get_k_data(symbol: str, period: str = "daily") -> list[dict[str, Any]]:
         return []
 
 
-def search_etf(keyword: str) -> list[dict[str, Any]]:
-    cache_key = f"search_etf:{keyword}"
-    cached = sync_memory_cache.get(cache_key)
-    if cached is not None:
-        return cached
-    try:
-        def _p():
-            import akshare as ak
-            with no_proxy():
-                return ak.fund_etf_spot_em()
-        df = run_in_thread(_p, timeout=8, executor="long")
-        _decode_df(df)
-        if keyword:
-            mask = df["代码"].str.contains(keyword, na=False) | df["名称"].str.contains(keyword, na=False)
-            df = df[mask]
-        results = []
-        for _, row in df.head(20).iterrows():
-            results.append({
-                "symbol": row["代码"], "name": row["名称"],
-                "price": float(row.get("最新价", 0) or 0),
-                "change_pct": float(row.get("涨跌幅", 0) or 0),
-                "market": "A", "type": "etf", "asset_type": "A",
-            })
-        sync_memory_cache.set(cache_key, results, 60)
-        return results
-    except Exception:
-        return []
-
-
 def fetch_etf_list() -> list[dict[str, Any]]:
     """返回全量 ETF 列表（代码/名称/最新价/涨跌幅），用于本地关键字过滤。
     Sina 列表接口快（~3s），akshare spot 兜底（慢但稳定）。"""

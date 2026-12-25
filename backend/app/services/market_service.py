@@ -582,7 +582,9 @@ async def search_etf(keyword: str) -> list[dict[str, Any]]:
 
     try:
         async with async_session() as session:
-            stmt = select(Instrument).where(Instrument.is_active == True)  # noqa: E712
+            stmt = select(Instrument).where(
+                Instrument.is_active.is_(True), Instrument.market == "A", Instrument.asset_type == "etf",
+            )
             if keyword:
                 kw = keyword.lower()
                 stmt = stmt.where(
@@ -615,15 +617,18 @@ async def search_etf(keyword: str) -> list[dict[str, Any]]:
     from ..fetchers.china_market import fetch_etf_list
 
     full = await cache_get("etf:list")
-    if full is None:
-        full = await _call(fetch_etf_list, timeout=30)
-        await cache_set("etf:list", full or [], CACHE_TTL["etf_list"])
     if not full:
-        return []
-    if not keyword:
-        return full[:20]
+        full = await _call(fetch_etf_list, timeout=30)
+        if not full:
+            logger.warning("[search_etf] ETF feed unavailable, skipping cache")
+            return []
+        await cache_set("etf:list", full, CACHE_TTL["etf_list"])
     kw = keyword.lower()
-    return [e for e in full if kw in e["symbol"].lower() or kw in e["name"].lower()][:20]
+    matches = [
+        {**e, "market": "A", "type": "etf", "asset_type": "etf"}
+        for e in full if kw in e["symbol"].lower() or kw in e["name"].lower()
+    ]
+    return _sort_search_results(matches, keyword)[:20]
 
 
 HKUS_ETF_MAP: list[dict[str, str]] = [

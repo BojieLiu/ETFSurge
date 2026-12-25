@@ -85,10 +85,6 @@ async def search(
       index → indices_meta 表（name/pinyin/first_letter ilike）；all（默认）→
       现有 symbol 段 + 尾部追加 sector/index 段（向后兼容，旧调用方不受影响）。
     """
-    from sqlalchemy import or_, select
-
-    from ..models.search import Instrument
-
     mkt = str(market or "").upper() or None
     kind = str(kind or "all").lower()
 
@@ -101,39 +97,9 @@ async def search(
 
     # kind=symbol（或 all）：先走既有 symbol 逻辑
     if mkt == "A":
-        # F3-2: 个股搜索优先（instruments 表）→ 空则降级 levistock 个股 → 再降 ETF
+        # A 股查询保留 30 条本地上限，跨市场查询只取 10 条。
         try:
-            async with async_session() as session:
-                stmt = select(Instrument).where(
-                    Instrument.is_active == True,  # noqa: E712
-                    Instrument.market == "A",
-                    Instrument.asset_type == "stock",
-                )
-                if keyword:
-                    kw = keyword.lower()
-                    stmt = stmt.where(
-                        or_(
-                            Instrument.symbol.ilike(f"%{kw}%"),
-                            Instrument.name.ilike(f"%{kw}%"),
-                            Instrument.pinyin.ilike(f"%{kw}%"),
-                            Instrument.first_letter.ilike(f"%{kw}%"),
-                        )
-                    )
-                stmt = stmt.limit(30)
-                rows = (await session.execute(stmt)).scalars().all()
-                if rows:
-                    items = [{
-                        "symbol": r.symbol, "name": r.name,
-                        "market": r.market, "asset_type": r.asset_type,
-                        "type": "stock",
-                    } for r in rows]
-                    return _sort_search_results(items, keyword)
-        except Exception as e:
-            logger.warning("[search] stock search failed: %s", e)
-
-        # F3-2: instruments 空 → levistock 个股降级（贵州茅台等）
-        try:
-            stocks = await _search_a_stocks(keyword)
+            stocks = await _search_a_stocks(keyword, local_limit=30)
             if stocks:
                 return _sort_search_results(stocks, keyword)
         except Exception as e:
@@ -154,14 +120,21 @@ async def search(
         return await search_hk_us(keyword, include_stocks=include_stocks, market="US")
 
     # 默认 / global：跨市场合并（A股ETF → A股个股(include_stocks) → HK → US）
-    try:
-        a_etf, hk_us = await asyncio.gather(
-            market_data_hub.search_etf(keyword),
-            search_hk_us(keyword, enrich=False, include_stocks=include_stocks),
-        )
-    except Exception as e:
-        logger.warning("[search] cross-market merge failed: %s", e)
-        a_etf, hk_us = [], []
+    a_etf, hk_us = await asyncio.gather(
+        market_data_hub.search_etf(keyword),
+        search_hk_us(keyword, enrich=False, include_stocks=include_stocks),
+        return_exceptions=True,
+    )
+    if isinstance(a_etf, BaseException):
+        if not isinstance(a_etf, Exception):
+            raise a_etf
+        logger.warning("[search] A ETF segment failed: %s", a_etf)
+        a_etf = []
+    if isinstance(hk_us, BaseException):
+        if not isinstance(hk_us, Exception):
+            raise hk_us
+        logger.warning("[search] HK/US segment failed: %s", hk_us)
+        hk_us = []
 
     merged: list[dict[str, Any]] = []
     # A 股 ETF 段：过滤非 ETF 行，避免与 _search_a_stocks 的个股结果重复
@@ -477,10 +450,10 @@ def _match_static_a_stock_base(keyword: str) -> list[dict[str, Any]]:
     return out
 
 
-async def _search_a_stocks(keyword: str) -> list[dict[str, Any]]:
+async def _search_a_stocks(keyword: str, *, local_limit: int = 10) -> list[dict[str, Any]]:
     """A 股个股搜索：instruments 表（market=A, asset_type=stock）→ 空则 levistock 降级。
 
-    仅供默认分支 include_stocks=true 使用；market=A 分支保持既有行为不动。
+    A 股及跨市场分支共用本地查询和降级链。
     """
     from sqlalchemy import or_, select
 
@@ -503,7 +476,7 @@ async def _search_a_stocks(keyword: str) -> list[dict[str, Any]]:
                         Instrument.first_letter.ilike(f"%{kw}%"),
                     )
                 )
-            stmt = stmt.limit(10)
+            stmt = stmt.limit(local_limit)
             rows = (await session.execute(stmt)).scalars().all()
             if rows:
                 return [{

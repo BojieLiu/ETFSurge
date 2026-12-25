@@ -612,6 +612,8 @@ async def test_search_etf_fallback_has_market_and_type(monkeypatch):
             return []
 
     monkeypatch.setattr(ms, "async_session", lambda: _FakeSessionNoRows())
+    monkeypatch.setattr(ms, "cache_get", AsyncMock(return_value=None))
+    monkeypatch.setattr(ms, "cache_set", AsyncMock())
     # 模拟 fetch_etf_list 修复后的形状（含 market / type）
     monkeypatch.setattr(
         "app.fetchers.china_market.fetch_etf_list",
@@ -624,6 +626,7 @@ async def test_search_etf_fallback_has_market_and_type(monkeypatch):
     )
 
     results = await ms.search_etf("510300")
+    assert results[0]["asset_type"] == "etf"
     assert results, "降级路径应返回结果"
     for r in results:
         assert "market" in r, f"search_etf 降级路径缺 market 键: {r}"
@@ -721,3 +724,16 @@ class TestSearchUsSinaSuggestR84:
         assert any(r["symbol"] == "TQQQ" and r["type"] == "etf" for r in rows), rows
         assert not any("suggestvalue" in (r["symbol"] or "") for r in rows), rows
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", ["A", "HK"])
+async def test_search_keeps_successful_market(monkeypatch, failed):
+    def source(market):
+        if failed == market:
+            return AsyncMock(side_effect=TimeoutError)
+        return AsyncMock(return_value=[{"symbol": "510300" if market == "A" else "02800",
+                                       "market": market, "type": "etf", "name": "ETF"}])
+    monkeypatch.setattr(market_data_hub, "search_etf", source("A"))
+    monkeypatch.setattr(market_router, "search_hk_us", source("HK"))
+    result = await market_router.search("ETF", None, False, "symbol")
+    assert [r["market"] for r in result] == ["HK" if failed == "A" else "A"]

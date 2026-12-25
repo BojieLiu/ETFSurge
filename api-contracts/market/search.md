@@ -201,3 +201,9 @@ def _sort_search_results(items: list[dict], keyword: str) -> list[dict]:
 - [x] 默认分支排序 A股ETF → A股个股 → HK → US；总计 ≤ 30
 - [x] 前端 WatchlistPanel 传 `include_stocks: true` 且 `selectSuggestion` 回填 asset_type
 - [x] verify_e2e 覆盖 `search` / `hk-market` / `us-market` 模块（无恒过断言）
+
+### Round64 R231 · Segment isolation / 分段隔离
+
+- A 股 ETF 段只接收 A 市场 ETF，本地与回源均输出 `market=A`、`type=etf`、`asset_type=etf`。AAPL 不得出现在该段。境外仍沿用市场码及独立品种字段。
+- A failed segment cannot discard successful matches from another market. A failed ETF feed is not a valid list for the one-hour cache.
+- 采集不完整时保留缺失标的及其更新时间。静态指数只补缺项，不得将静态列表视为完整动态采集。此约定不新增响应字段，也不改变 A 市场个股优先顺序。
