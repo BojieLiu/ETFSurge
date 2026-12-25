@@ -4,7 +4,7 @@ TDD integration tests for design_pipeline and strategy_check_pipeline.
 
 Test cases (per design-check-pipeline-redesign.md §4.1):
   1. test_pipeline_full_success      — LLM succeeds → report_quality="full"
-  2. test_pipeline_llm_timeout       — LLM times out → report_quality="fallback"
+  2. test_pipeline_llm_timeout       — LLM times out → report_quality="partial"
   3. test_pipeline_empty_pool        — empty candidates → task failed
   4. test_pipeline_ws_notify         — WS receives progress + completed events
   5. test_strategy_check_pipeline    — strategy check pipeline basic flow
@@ -82,6 +82,85 @@ def _make_mock_session(design_id: int = 1001):
 
 
 # ── Design Pipeline Tests ─────────────────────────────────────────
+
+@pytest.mark.parametrize("failure", [None, "commit", "missing", "partial_commit"])
+async def test_final_quality_tracks_committed_report(task_db, task_mgr, failure):
+    """Use a real SQLite design row and capture the actual task notification."""
+    from app.models.portfolio_design import PortfolioDesign
+    from app.tasks import task_manager as tm
+
+    plans = _mock_strategies()
+    plans[0]["etfs"].extend([
+        {"symbol": "510050", "weight": 0.15},
+        {"symbol": "511880", "weight": 0.1},
+    ])
+    candidate = (
+        "## 市场分析\n投入 100000 元，比较基准 000300。原持仓 510300。\n"
+        "## 市场分析\n新增持仓 510500。"
+    )
+    initial, final = task_db(), task_db()
+    if failure in ("commit", "partial_commit"):
+        final.commit = AsyncMock(side_effect=RuntimeError("forced commit failure"))
+    elif failure == "missing":
+        final.get = AsyncMock(return_value=None)
+    t = await task_mgr.create_task(task_type="design", params={"capital": 100000})
+    with (
+        patch.object(tm, "async_session", side_effect=[initial, final]),
+        patch("app.services.strategy_design.generate_enhanced_design", new_callable=AsyncMock,
+              return_value={"strategies": plans, "market_context": _mock_market_context()}),
+        patch("app.analysis.llm.generate_design_report", new_callable=AsyncMock,
+              return_value="" if failure == "partial_commit" else candidate),
+        patch.object(tm.notify_manager, "broadcast", new_callable=AsyncMock) as broadcast,
+    ):
+        await tm.design_pipeline(task_mgr, t["task_id"])
+    task = await task_mgr.get_task(t["task_id"])
+    last = broadcast.await_args.args[0]
+    async with task_db() as db:
+        design = await db.get(PortfolioDesign, task["record_id"])
+        assert design.id == last["design_id"] == task["result"]["design_id"]
+        assert task["result"]["report_quality"] == last["report_quality"] == design.report_quality
+        if failure:
+            assert task["status"] == last["status"] == "completed_with_errors"
+            assert design.report_quality == "pending"
+            assert "新增持仓" not in design.design_text
+            assert all(c.args[0].get("report_quality") != "full" for c in broadcast.await_args_list)
+        else:
+            assert task["status"] == last["status"] == "completed"
+            assert design.report_quality == "full"
+            text = design.design_text
+            assert text.count("## 市场分析") == 1
+            assert text.count("一致性说明") == 1
+            note = text.split("一致性说明")[1]
+            assert "510500" in note
+            assert not any(s in note for s in ("100000", "000300", "510300"))
+            assert "510500" not in design.strategies_json
+
+
+async def test_empty_quality_is_announced_only_after_commit(task_db, task_mgr):
+    from app.models.portfolio_design import PortfolioDesign
+    from app.tasks import task_manager as tm
+
+    t = await task_mgr.create_task(task_type="design", params={"capital": 100000})
+    plans = _mock_strategies()
+    for plan in plans:
+        plan["etfs"] = [{"symbol": "CASH", "weight": 1.0}]
+    with (
+        patch.object(tm, "async_session", task_db),
+        patch("app.services.strategy_design.generate_enhanced_design", new_callable=AsyncMock,
+              return_value={"strategies": plans, "market_context": _mock_market_context()}),
+        patch("app.analysis.llm.generate_design_report", new_callable=AsyncMock) as generate,
+        patch.object(tm.notify_manager, "broadcast", new_callable=AsyncMock) as broadcast,
+    ):
+        await tm.design_pipeline(task_mgr, t["task_id"])
+    generate.assert_not_awaited()
+    task = await task_mgr.get_task(t["task_id"])
+    last = broadcast.await_args.args[0]
+    assert task["status"] == last["status"] == "failed"
+    async with task_db() as db:
+        design = await db.get(PortfolioDesign, task["record_id"])
+        assert design.id == last["record_id"]
+        assert design.report_quality == task["result"]["report_quality"] == last["report_quality"] == "empty"
+
 
 class TestDesignPipeline:
     """Test design_pipeline() with mocked external dependencies.
@@ -173,7 +252,7 @@ class TestDesignPipeline:
     @patch("app.analysis.llm.generate_design_report", new_callable=AsyncMock)
     @patch("app.services.strategy_design.generate_enhanced_design", new_callable=AsyncMock)
     async def test_pipeline_llm_timeout(self, mock_gen_design, mock_llm, mock_db_session, task_mgr):
-        """Scenario: LLM raises exception → report_quality='fallback', data summary still available."""
+        """Scenario: LLM raises exception → report_quality='partial', data summary still available."""
         from app.tasks.task_manager import design_pipeline
 
         mock_gen_design.return_value = {

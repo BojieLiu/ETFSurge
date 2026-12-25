@@ -297,12 +297,16 @@ async def _design_pipeline_with_semaphore(mgr: "TaskManager", task_id: int) -> N
     # Lazy imports moved here from design_pipeline to be in the correct scope
     from ..analysis.llm import generate_design_report
     from ..services.strategy_design import generate_enhanced_design
-    from ..tasks.design_report import _build_plan_tables
+    from .design_report import (
+        _build_plan_tables,
+        _dedup_headers,
+        _validate_design_text,
+        _validate_report_consistency,
+    )
 
     design_id = None
     strategies = []
     market_context = {}
-    report_quality = "none"
 
     try:
         await mgr.update_task(task_id, status="running", progress=10, stage="数据采集与策略计算中")
@@ -403,7 +407,7 @@ async def _design_pipeline_with_semaphore(mgr: "TaskManager", task_id: int) -> N
         valid_count = 0
         for s in strategies:
             etfs = s.get("etfs") or []
-            non_cash = [a for a in etfs if a.get("symbol") != "CASH"]
+            non_cash = [a for a in etfs if a.get("symbol") and a["symbol"] != "CASH"]
             if len(non_cash) >= 1:
                 valid_count += 1
             else:
@@ -438,11 +442,11 @@ async def _design_pipeline_with_semaphore(mgr: "TaskManager", task_id: int) -> N
                     await db.refresh(record)
                     design_id = record.id
                     logger.info("[design_pipeline] empty allocation saved as design_id=%s (quality=empty)", design_id)
-                    # Z27 (M8): 回写 record_id — 此时 design_id 才产生，须在 :334 的 failed 通知之后
-                    await mgr.update_task(task_id, record_id=design_id)
-                    # 补发一次 WS 通知携带 record_id（前端同步任务面板的 recordId）
+                    # 补发已落库的关联 ID 与质量，首次失败通知尚无持久化结果。
+                    empty_result = {"design_id": design_id, "report_quality": "empty"}
+                    await mgr.update_task(task_id, record_id=design_id, result=empty_result)
                     await _notify(task_id, "failed", progress=0, record_id=design_id,
-                                  task_type="design")
+                                  task_type="design", extra=empty_result)
             except Exception as db_e:
                 logger.warning("[design_pipeline] failed to save empty allocation to DB: %s", db_e)
             return
@@ -467,16 +471,7 @@ async def _design_pipeline_with_semaphore(mgr: "TaskManager", task_id: int) -> N
             # round25 R36: 降级态（coarse）表格权重/因子分按档位渲染（与前端一致）
             precision=(market_context or {}).get("data_precision"),
         )
-        # F3 R1: 删除硬编码重复标题前缀——plan_tables 自带 "## 一、三种方案详解"，
-        # 旧代码前缀拼接后产生 2 个重复标题（task_manager Stage 4 路径不经过
-        # _validate_report_consistency → 从未去重）
-        design_text = "# ETF 组合设计方案\n" + plan_tables
-        # F3 R2: 写库前统一去重（所有写库路径都经过去重，不只 compose_and_push_report）
-        try:
-            from .design_report import _dedup_headers
-            design_text = _dedup_headers(design_text)
-        except Exception:
-            pass
+        design_text = _dedup_headers("# ETF 组合设计方案\n" + plan_tables)
 
         try:
             async with async_session() as db:
@@ -515,6 +510,8 @@ async def _design_pipeline_with_semaphore(mgr: "TaskManager", task_id: int) -> N
         await mgr.update_task(task_id, progress=80, stage="LLM 报告生成中")
         await _notify(task_id, "quick_ready", progress=80, stage="LLM 报告生成中")
 
+        full_text = None
+        completion_error = None
         try:
             # 从 market_context 取市场情绪，避免直接引用 market_data_hub（NameError 修复）
             market_sentiment = market_context.get("market_sentiment", {}) if market_context else {}
@@ -541,93 +538,47 @@ async def _design_pipeline_with_semaphore(mgr: "TaskManager", task_id: int) -> N
                     _llm_elapsed,
                 )
 
-            # P0-1 反假完成：LLM 空响应兜底文案（"报告生成失败"）不得标 quality=full。
-            # round23 遗留修复：generate_design_report 在 LLM 失败时返回
-            # _build_engine_fallback（含 "AI深度分析当前不可用" 标记）——非空但
-            # 不是 LLM 报告，同样不得标 full（引擎兜底冒充 LLM 报告 = 假完成）。
-            _FAIL_PLACEHOLDERS = ("报告生成失败",)
-            _ENGINE_FALLBACK_MARKERS = ("AI深度分析当前不可用", "策略引擎基于实时因子数据")
-            _analysis_is_placeholder = bool(
-                llm_analysis
-                and len(llm_analysis.strip()) > 0
-                and (
-                    any(p in llm_analysis for p in _FAIL_PLACEHOLDERS)
-                    or any(m in llm_analysis for m in _ENGINE_FALLBACK_MARKERS)
-                )
-            )
-            if llm_analysis and len(llm_analysis.strip()) > 0 and not _analysis_is_placeholder:
-                full_text = design_text + "\n\n## 二、市场环境与配置建议\n\n" + llm_analysis
-                try:
-                    async with async_session() as db:
-                        d = await db.get(PortfolioDesign, design_id)
-                        if d:
-                            d.design_text = full_text
-                            # Q03: Check if strategies have real ETFs before marking "full"
-                            has_real_etfs = any(
-                                e.get("symbol") != "CASH"
-                                for s in strategies
-                                for e in (s.get("etfs") or [])
-                            )
-                            d.report_quality = "full" if has_real_etfs else "partial"
-                            d.report_generated_at = datetime.utcnow()
-                            await db.commit()
-                            logger.info("[design_pipeline] report saved to design_id=%s (%d chars, quality=%s)",
-                                        design_id, len(full_text), d.report_quality)
-                except Exception as e:
-                    logger.warning("[design_pipeline] DB update for LLM report failed: %s", e)
-                report_quality = "full"
+            # 引擎兜底不是 LLM 正文。先检查模型本身，避免方案表掩盖缺失的方案。
+            placeholders = ("报告生成失败", "AI深度分析当前不可用", "策略引擎基于实时因子数据")
+            if llm_analysis and llm_analysis.strip() and not any(p in llm_analysis for p in placeholders):
+                checked = _validate_report_consistency(llm_analysis, strategies)
+                full_text = _dedup_headers(design_text + "\n\n## 二、市场环境与配置建议\n\n" + checked)
+                warnings = _validate_design_text(full_text)
+                if warnings:
+                    logger.warning("[design_pipeline] design_id=%s: %s", design_id, warnings)
             else:
-                logger.warning("[design_pipeline] LLM returned empty/placeholder report for design_id=%s", design_id)
-                try:
-                    async with async_session() as db:
-                        d = await db.get(PortfolioDesign, design_id)
-                        if d:
-                            # Q03: LLM timed out / returned placeholder → partial
-                            d.report_quality = "partial"
-                            await db.commit()
-                except Exception as e:
-                    logger.warning("[design_pipeline] DB update for partial fallback failed: %s", e)
-                report_quality = "partial"
-
+                logger.warning("[design_pipeline] empty/placeholder report for design_id=%s", design_id)
         except Exception as e:
-            logger.warning("[design_pipeline] LLM report generation failed for design_id=%s: %s", design_id, e)
-            # Q03: Mark as partial — allocation succeeded but LLM failed
-            try:
-                async with async_session() as db:
-                    d = await db.get(PortfolioDesign, design_id)
-                    if d:
-                        d.report_quality = "partial"
-                        await db.commit()
-            except Exception as db_e:
-                logger.warning("[design_pipeline] DB update after LLM failure failed: %s", db_e)
-            report_quality = "partial"
-            await mgr.update_task(
-                task_id,
-                progress=100,
-                status="completed_with_errors",
-                record_id=design_id,
-                result={
-                    "strategies": strategies,
-                    "market_context": market_context,
-                    "design_id": design_id,
-                    "report_quality": report_quality,
-                },
-            )
-            await _notify(task_id, "completed_with_errors", progress=100, stage="LLM 报告暂不可用",
-                          record_id=design_id, task_type="design",
-                          extra={"design_id": design_id, "report_quality": report_quality})
-            logger.info("[design_pipeline] task %d completed_with_errors (design_id=%s, quality=%s)",
-                        task_id, design_id, report_quality)
-            return
+            logger.warning("[design_pipeline] report generation failed for design_id=%s: %s", design_id, e)
+            completion_error = "LLM 报告暂不可用"
 
-        await mgr.update_task(task_id, progress=95, stage="报告完成")
-        await _notify(task_id, "quick_ready", progress=95, stage="报告完成")
+        # 只发布已提交的报告质量。最终更新回滚时保留首次写入确认的 pending。
+        report_quality = "pending"
+        try:
+            async with async_session() as db:
+                saved = await db.get(PortfolioDesign, design_id)
+                if saved is None:
+                    raise LookupError(f"design_id={design_id} missing")
+                if full_text:
+                    saved.design_text = full_text
+                    saved.report_generated_at = datetime.utcnow()
+                quality = "full" if full_text else "partial"
+                saved.report_quality = quality
+                await db.commit()
+                report_quality = quality
+        except Exception:
+            logger.exception("[design_pipeline] report save failed for design_id=%s", design_id)
+            completion_error = "报告保存失败"
+
+        if not completion_error:
+            await mgr.update_task(task_id, progress=95, stage="报告完成")
+            await _notify(task_id, "quick_ready", progress=95, stage="报告完成")
 
         # ── Stage 6: NOTIFY (progress 95→100%) ──
+        status = "completed_with_errors" if completion_error else "completed"
+        stage = completion_error or "设计完成"
         await mgr.update_task(
-            task_id,
-            progress=100,
-            status="completed",
+            task_id, progress=100, status=status, stage=stage, error_message=completion_error,
             record_id=design_id,
             result={
                 "strategies": strategies,
@@ -636,12 +587,11 @@ async def _design_pipeline_with_semaphore(mgr: "TaskManager", task_id: int) -> N
                 "report_quality": report_quality,
             },
         )
-        await _notify(task_id, "completed", progress=100, stage="设计完成",
+        await _notify(task_id, status, progress=100, stage=stage,
                       record_id=design_id, task_type="design",
                       extra={"design_id": design_id, "report_quality": report_quality})
-
-        logger.info("[design_pipeline] task %d completed (design_id=%s, quality=%s)",
-                    task_id, design_id, report_quality)
+        logger.info("[design_pipeline] task %d %s (design_id=%s, quality=%s)",
+                    task_id, status, design_id, report_quality)
 
     except asyncio.TimeoutError:
         error_msg = "方案生成超时，数据源响应过慢，请稍后重试"

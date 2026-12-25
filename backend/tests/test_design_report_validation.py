@@ -1,45 +1,25 @@
-"""Tests: Design report content validation (7.4 P1).
-
-TDD: Written before implementation.
-Covers:
-  - _validate_design_text: checks report content completeness
-  - count_repeated_headers: detects duplicate markdown headers
-  - report truncation detection
-"""
-import pytest
+"""Exercise production report validation, including repeat processing."""
+from app.tasks.design_report import (
+    _count_repeated_headers,
+    _validate_design_text,
+    _validate_report_consistency,
+)
 
 
-def _validate_design_text(design_text: str) -> list[str]:
-    """Stub: will be imported from design_report after implementation."""
-    warnings = []
-    if "## 一、三种方案详解" not in design_text:
-        warnings.append("缺少方案详解标题")
-    # Check repeated headers
-    if _count_repeated_headers(design_text) > 0:
-        warnings.append("存在重复标题")
-    # Check for truncated content
-    if any("适合中等风" in line and "险偏好" not in line for line in design_text.splitlines()):
-        warnings.append("存在截断描述")
-    # Check minimum length
-    if len(design_text) < 200:
-        warnings.append("报告内容过短")
-    return warnings
+def test_consistency_note_is_idempotent_and_does_not_flag_benchmarks():
+    plans = [{"label": "防御型", "etfs": [{"symbol": "510300"}]}]
+    text = "投入 100000 元，比较基准 000300，新增持仓510500。"
+    checked = _validate_report_consistency(text, plans)
+    assert checked.count("510500") == 2
+    assert checked.count("100000") == checked.count("000300") == 1
+    assert checked.count("方案说明") == 1
+    assert _validate_report_consistency(checked, plans) == checked
 
 
-def _count_repeated_headers(text: str) -> int:
-    """Stub: count repeated markdown headers."""
-    import re
-    headers = re.findall(r'^#{1,6}\s+.*$', text, re.MULTILINE)
-    seen = set()
-    repeats = 0
-    for h in headers:
-        if h in seen:
-            repeats += 1
-        seen.add(h)
-    return repeats
-
-
-# ─── Tests ─────────────────────────────────────────────────
+def test_all_cash_note_is_idempotent():
+    text = _validate_report_consistency("现金", [])
+    assert text.count("100%现金") == 1
+    assert _validate_report_consistency(text, []) == text
 
 def test_validate_design_text_full_report():
     """Complete report should pass validation with no warnings."""

@@ -447,129 +447,55 @@ def _validate_report_consistency(report_text: str, strategies: list[dict]) -> st
     """
     import re
 
-    fixes_applied = 0
+    duplicate = _count_repeated_headers(report_text) > 0
+    report_text = _dedup_headers(report_text)
+    if duplicate and "报告存在重复章节标题，已自动去重" not in report_text:
+        report_text += "\n\n> **📝 格式说明**：报告存在重复章节标题，已自动去重。"
 
-    # ── 重复章节标题检测 ──
-    headers = re.findall(r"^(##+)\s+(.+)$", report_text, re.MULTILINE)
-    seen_headers: dict[str, list[int]] = {}
-    dup_lines: list[int] = []
-    for i, (level, title) in enumerate(headers):
-        key = f"{level}|{title.strip()}"
-        if key in seen_headers:
-            dup_lines.append(i)
-        else:
-            seen_headers[key] = [i]
-    if dup_lines:
-        logger.warning(
-            "[design_report] Detected %d duplicate section headers in LLM report",
-            len(dup_lines),
-        )
-        dup_note = (
-            "\n\n> **📝 格式说明**：报告存在重复章节标题，已自动去重。"
-            "请以方案卡片中的完整方案信息为准。"
-        )
-        report_text += dup_note
-        fixes_applied += len(dup_lines)
-        # Remove duplicate header lines from the text
-        lines = report_text.split("\n")
-        # Track which header lines (by index in lines) are duplicates
-        header_line_indices: dict[str, int] = {}  # key -> first occurrence line index
-        dedup_lines = []
-        for line in lines:
-            m = re.match(r"^(##+)\s+(.+)$", line)
-            if m:
-                key = f"{m.group(1)}|{m.group(2).strip()}"
-                if key in header_line_indices:
-                    # Skip duplicate header line
-                    fixes_applied += 1
-                    continue
-                header_line_indices[key] = len(dedup_lines)
-            dedup_lines.append(line)
-        report_text = "\n".join(dedup_lines)
-
-    # ── 空白行规范化 ──
-    original_len = len(report_text)
-    # R6: 空行规范化——3+ 连续空行压到 2（与 _dedup_headers 同规格，避免 LLM 空行堆叠）
-    report_text = re.sub(r"\n{3,}", "\n\n", report_text)
-    collapsed = original_len - len(report_text)
-    if collapsed > 0:
-        logger.info(
-            "[design_report] Collapsed %d chars of excess blank lines in LLM report",
-            collapsed,
-        )
-        fixes_applied += 1
-
-    # ── 提取引擎策略中的所有 ETF 代码 ──
-    engine_symbols: set[str] = set()
-    total_real_etfs = 0
-    for s in strategies:
-        for a in s.get("allocations") or s.get("etfs") or []:
-            sym = a.get("symbol", "")
-            if sym and sym != "CASH":
-                engine_symbols.add(sym)
-                total_real_etfs += 1
-
-    # Q04: 检查是否所有方案均为空（无真实 ETF）
-    if total_real_etfs == 0:
-        logger.warning(
-            "[design_report] All strategies have 0 real ETFs — appending empty allocation footnote"
-        )
-        empty_note = (
-            "\n\n> **⚠️ 方案数据说明**：当前所有方案均无真实 ETF 标的（100%现金），"
-            "因子评分均低于选标阈值或数据源不可用。"
-            "建议在市场数据恢复正常后重新生成设计方案。"
-        )
-        report_text += empty_note
+    engine_symbols = {
+        str(a["symbol"])
+        for s in strategies
+        for a in (s.get("allocations") or s.get("etfs") or [])
+        if a.get("symbol") and a["symbol"] != "CASH"
+    }
+    if not engine_symbols:
+        if "当前所有方案均无真实 ETF 标的" not in report_text:
+            report_text += "\n\n> **⚠️ 方案数据说明**：当前所有方案均无真实 ETF 标的（100%现金）。"
         return report_text
 
-    # 提取报告中所有 ETF 代码（6 位纯数字）
-    report_symbols: set[str] = set(re.findall(r"\b(\d{6})\b", report_text))
+    # 中文与数字之间没有 \b 边界。排除金额、日期及明确的基准引用，保留持仓代码。
+    extra_symbols = set()
+    for match in re.finditer(r"(?<![0-9.])([0-9]{6})(?![0-9])", report_text):
+        before = report_text[max(0, match.start() - 24):match.start()]
+        after = report_text[match.end():match.end() + 16]
+        if re.search(r"(?:基准|指数|本金|资金|金额|投入|[¥￥])[\s:：为（(]*$", before):
+            continue
+        if re.match(r"(?:\.\d+)?\s*(?:万?元|人民币|年|月|日)", after):
+            continue
+        if match[1] not in engine_symbols:
+            extra_symbols.add(match[1])
 
-    # 差集：LLM 写了哪些引擎没有的标的
-    extra_symbols = report_symbols - engine_symbols
-    if extra_symbols:
-        logger.error(
-            "[design_report] LLM introduced %d symbols outside engine pool: %s",
-            len(extra_symbols), sorted(extra_symbols)
-        )
-        extra_note = (
+    if extra_symbols and "以下代码在报告中出现但不在引擎方案中" not in report_text:
+        logger.error("[design_report] LLM introduced symbols outside engine pool: %s",
+                     sorted(extra_symbols))
+        report_text += (
             "\n\n> **⚠️ 一致性说明**：以下代码在报告中出现但不在引擎方案中："
             + ", ".join(sorted(extra_symbols))
             + "。以上分析仅供参考，实际配置以方案卡片中的 ETF 标的和权重为准。"
         )
-        report_text += extra_note
-        fixes_applied += 1
 
-    # 检查是否覆盖了三种方案
-    plan_names = [s.get("label", "") or s.get("style", "") for s in strategies]
     missing = []
-    for n in plan_names:
-        if not n:
-            continue
-        if n in report_text:
-            continue
-        # 容忍别名匹配：LLM 可能用 positioning/portfolio_name 而非 label
-        s_match = [s for s in strategies if (s.get("label") == n or s.get("style") == n)]
-        if s_match:
-            pos = s_match[0].get("positioning", "") or s_match[0].get("portfolio_name", "")
-            if pos and pos in report_text:
-                continue
-        missing.append(n)
+    for strategy in strategies:
+        name = strategy.get("label") or strategy.get("style")
+        aliases = (name, strategy.get("positioning"), strategy.get("portfolio_name"))
+        if name and not any(alias and alias in report_text for alias in aliases):
+            missing.append(name)
     if missing:
-        miss_note = (
-            "\n\n> **📋 方案说明**：系统共生成 "
-            + "、".join(plan_names)
-            + " 三个方案，报告未完整展开的方案请参考「方案卡片」Tab 查看完整明细。"
+        report_text += (
+            "\n\n> **📋 方案说明**：报告未完整展开的方案为"
+            + "、".join(missing)
+            + "，请参考「方案卡片」Tab 查看完整明细。"
         )
-        report_text += miss_note
-        fixes_applied += 1
-
-    if fixes_applied > 0:
-        logger.info(
-            "[design_report] _validate_report_consistency applied %d total fixes",
-            fixes_applied,
-        )
-
     return report_text
 
 
