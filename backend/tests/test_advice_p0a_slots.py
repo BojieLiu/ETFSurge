@@ -437,17 +437,17 @@ CASE_IDS = [c["id"] for c in CASES]
 # ── meta-tests: the gold set must stay trustworthy ─────────────────────────
 
 
-def test_goldset_file_exists_and_has_cases():
+def test_l1_goldset_file_exists_and_has_cases():
     assert GOLDEN_PATH.exists(), f"missing gold set: {GOLDEN_PATH}"
     assert len(CASES) >= 60, f"gold set shrank to {len(CASES)} cases (floor 60)"
 
 
-def test_case_ids_are_unique():
+def test_l1_case_ids_are_unique():
     dupes = {i for i in CASE_IDS if CASE_IDS.count(i) > 1}
     assert not dupes, f"duplicate case ids: {sorted(dupes)}"
 
 
-def test_every_case_is_traceable_and_annotated():
+def test_l1_every_case_is_traceable_and_annotated():
     """A case without provenance is unreviewable, so it is a build error.
 
     This is the check that keeps the gold set from decaying into a pile of
@@ -709,17 +709,17 @@ CASE_IDS_L2 = [c["id"] for c in CASES_L2]
 # ── meta-tests ────────────────────────────────────────────────────────────
 
 
-def test_goldset_file_exists_and_has_cases():
+def test_l2_goldset_file_exists_and_has_cases():
     assert GOLDEN_PATH_L2.exists(), f"missing gold set: {GOLDEN_PATH_L2}"
     assert len(CASES_L2) >= 3, f"gold set has only {len(CASES_L2)} cases"
 
 
-def test_case_ids_are_unique():
+def test_l2_case_ids_are_unique():
     dupes = {i for i in CASE_IDS_L2 if CASE_IDS_L2.count(i) > 1}
     assert not dupes, f"duplicate case ids: {sorted(dupes)}"
 
 
-def test_every_case_is_traceable_and_annotated():
+def test_l2_every_case_is_traceable_and_annotated():
     for case in CASES_L2:
         assert case.get("source"), f"{case['id']}: missing source"
         assert case.get("notes"), f"{case['id']}: missing notes"
