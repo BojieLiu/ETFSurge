@@ -7,6 +7,8 @@
 import asyncio
 import logging
 import os
+from datetime import datetime
+from typing import cast
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +38,7 @@ async def _collect() -> list[dict]:
 
 
 async def sync_instruments_table() -> int:
-    """全量同步 instruments 表。成功返回行数；失败/被锁返回 0；永不抛异常。"""
+    """增量同步 instruments 表。成功返回行数；失败/被锁返回 0；永不抛异常。"""
     global _syncing
     if _sync_disabled():
         logger.info("[instruments-sync] INSTRUMENTS_SYNC_DISABLED=1 — skip")
@@ -48,34 +50,58 @@ async def sync_instruments_table() -> int:
         _syncing = True
         try:
             # O1: 整体超时保护——黑洞段（US）在窗口内必然结束，不阻塞事件循环
+            started = datetime.utcnow()
             rows = await asyncio.wait_for(_collect(), timeout=_INSTRUMENTS_SYNC_TIMEOUT)
             if not rows:
                 logger.warning(
                     "[instruments-sync] all segments failed — keeping existing table"
                 )
                 return 0
-            from sqlalchemy import delete
+            from sqlalchemy import CursorResult, Table
+            from sqlalchemy.dialects.sqlite import insert
 
             from app.database import async_session, init_db
             from app.models.search import Instrument
 
+            # No source guarantees a complete listing. Never infer removals from absence.
+            values = []
+            seen: dict[str, str] = {}
+            for r in rows:
+                symbol, market = r.get("symbol"), r.get("market")
+                if not symbol or not market or not r.get("name"):
+                    continue
+                if symbol in seen:
+                    if seen[symbol] != market:
+                        raise ValueError(f"conflicting markets for {symbol}")
+                    continue
+                seen[symbol] = market
+                values.append(dict(symbol=symbol, name=r["name"], market=market,
+                                   asset_type=r["asset_type"], pinyin=r.get("pinyin", ""),
+                                   first_letter=r.get("first_letter", ""), updated_at=started))
+            if not values:
+                return 0
+            # Compare inside SQLite so a late CLI/startup batch cannot overwrite a
+            # newer observation. Keep local activation flags and foreign-market rows.
+            t = Instrument.__table__
+            stmt = insert(cast(Table, t))
+            new = stmt.excluded
+            update_fields = ("name", "asset_type", "pinyin", "first_letter", "updated_at")
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[t.c.symbol],
+                set_={key: new[key] for key in update_fields},
+                where=(
+                    (t.c.market == new.market) & (t.c.asset_type == new.asset_type)
+                    & (t.c.updated_at.is_(None) | (t.c.updated_at < new.updated_at))
+                ),
+            )
             await init_db()
             async with async_session() as session:
-                await session.execute(delete(Instrument))
-                session.add_all([
-                    Instrument(
-                        symbol=r["symbol"],
-                        name=r["name"],
-                        market=r["market"],
-                        asset_type=r["asset_type"],
-                        pinyin=r.get("pinyin", ""),
-                        first_letter=r.get("first_letter", ""),
-                    )
-                    for r in rows
-                ])
+                result = await session.execute(stmt, values)
                 await session.commit()
-            logger.info("[instruments-sync] done: %d rows written", len(rows))
-            return len(rows)
+            written = cast(CursorResult, result).rowcount
+            if written < len(values):
+                logger.info("[instruments_sync] kept %d existing rows on conflict", len(values) - written)
+            return written
         except Exception as e:  # noqa: BLE001 — 启动路径失败静默（不阻塞应用）
             logger.warning("[instruments-sync] failed (non-fatal): %s", e)
             return 0

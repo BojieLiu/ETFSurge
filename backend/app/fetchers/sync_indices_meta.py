@@ -281,40 +281,11 @@ async def collect_all() -> list[dict]:
 
 
 async def sync():
-    from sqlalchemy import delete
+    """CLI shares the startup writer, including its timeout and failure guards."""
+    from app.services.indices_meta_sync import sync_indices_meta_table
 
-    from app.database import async_session, init_db
-    from app.models.search import IndexMeta
-
-    rows = await collect_all()
-    if not rows:
-        print("[sync_indices_meta] no data collected, abort")
-        return
-
-    # 补全拼音
-    for r in rows:
-        if "pinyin" not in r:
-            r["pinyin"], r["first_letter"] = _to_pinyin(r["name"])
-
-    await init_db()
-    async with async_session() as session:
-        # 全量替换（数据量 ~2000 行，简单可靠）
-        await session.execute(delete(IndexMeta))
-        session.add_all([
-            IndexMeta(
-                symbol=r["symbol"],
-                name=r["name"],
-                market=r["market"],
-                category=r["category"],
-                index_type=r["index_type"],
-                source=r["source"],
-                pinyin=r.get("pinyin", ""),
-                first_letter=r.get("first_letter", ""),
-            )
-            for r in rows
-        ])
-        await session.commit()
-    print(f"[sync_indices_meta] done. {len(rows)} rows written.")
+    count = await sync_indices_meta_table()
+    print(f"[sync_indices_meta] {count} rows written.")
 
 
 if __name__ == "__main__":

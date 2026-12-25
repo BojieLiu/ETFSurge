@@ -17,24 +17,102 @@ def _row(symbol, name, market="A", asset_type="stock"):
             "asset_type": asset_type, "pinyin": "", "first_letter": ""}
 
 
-async def test_sync_table_writes_rows():
-    """数据正常 → 全量替换（delete + add_all + commit）。"""
-    rows = [_row("600519", "贵州茅台"), _row("510300", "沪深300ETF", asset_type="etf")]
-    with patch.object(insvc, "_collect", new=AsyncMock(return_value=rows)), \
-         patch("app.database.init_db", new=AsyncMock()), \
-         patch("app.database.async_session") as mock_ctx:
-        mock_session = AsyncMock()
-        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_session.__aexit__ = AsyncMock(return_value=False)
-        mock_ctx.return_value = mock_session
+@pytest.fixture
+async def metadata_sessions(monkeypatch):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-        n = await insvc.sync_instruments_table()
+    from app import database
+    from app.models.search import IndexMeta, Instrument
 
-    assert n == 2
-    executed = [c.args[0] for c in mock_session.execute.await_args_list]
-    assert any("delete" in str(a).lower() for a in executed if a is not None)
-    assert mock_session.add_all.call_count == 1
-    assert mock_session.commit.await_count == 1
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        for table in (Instrument.__table__, IndexMeta.__table__):
+            await conn.run_sync(table.create)
+    sessions = async_sessionmaker(engine)
+    monkeypatch.setattr(database, "async_session", sessions)
+    monkeypatch.setattr(database, "init_db", AsyncMock())
+    monkeypatch.delenv("INSTRUMENTS_SYNC_DISABLED", raising=False)
+    monkeypatch.delenv("INDICES_SYNC_DISABLED", raising=False)
+    try:
+        yield sessions
+    finally:
+        await engine.dispose()
+
+
+async def test_sync_table_writes_rows(metadata_sessions, monkeypatch):
+    from datetime import datetime, timedelta
+
+    from app.models.search import Instrument
+    from app.services import market_service as ms
+
+    old = datetime(2020, 1, 2)
+    newer = datetime.utcnow() + timedelta(hours=1)
+    async with metadata_sessions() as db:
+        db.add_all([
+            Instrument(**_row("510300", "沪深300ETF", asset_type="etf"), updated_at=old),
+            Instrument(**_row("600519", "贵州茅台"), updated_at=newer),
+            Instrument(**_row("00700", "腾讯控股", "HK"), updated_at=old),
+        ])
+        await db.commit()
+    rows = [_row("AAPL", "Apple", "US", "US"), _row("600519", "stale"),
+            _row("00700", "wrong market", "US")]
+    monkeypatch.setattr(insvc, "_collect", AsyncMock(return_value=rows))
+    assert await insvc.sync_instruments_table() == 1
+    async with metadata_sessions() as db:
+        assert (await db.get(Instrument, "510300")).updated_at == old
+        assert (await db.get(Instrument, "600519")).name == "贵州茅台"
+        assert (await db.get(Instrument, "00700")).market == "HK"
+        assert (await db.get(Instrument, "AAPL")).name == "Apple"
+    monkeypatch.setattr(ms, "async_session", metadata_sessions)
+    monkeypatch.setattr(ms, "cache_get", AsyncMock(return_value=[]))
+    monkeypatch.setattr(ms, "_call", AsyncMock(return_value=[]))
+    cache_set = AsyncMock()
+    monkeypatch.setattr(ms, "cache_set", cache_set)
+    assert await ms.search_etf("AAPL") == []
+    assert await ms.search_etf("600519") == []
+    assert [r["symbol"] for r in await ms.search_etf("沪深300")] == ["510300"]
+    cache_set.assert_not_awaited()
+
+
+async def test_static_indices_preserve_dynamic_rows(metadata_sessions, monkeypatch):
+    from datetime import datetime
+
+    from app.fetchers import sync_indices_meta as fetch
+    from app.models.search import IndexMeta
+    from app.services.indices_meta_sync import sync_indices_meta_table
+
+    old = datetime(2020, 1, 2)
+    seed = fetch._STATIC_EXTRA_INDICES[0]
+    async with metadata_sessions() as db:
+        for symbol, market in [("000300", "A"), (seed["symbol"], seed["market"])]:
+            db.add(IndexMeta(symbol=symbol, name="dynamic", source="sina",
+                             category="broad", market=market, updated_at=old))
+        await db.commit()
+    for name in ("_fetch_sina_a_indices", "_fetch_sina_hk_indices",
+                 "_fetch_ths_industry_indices", "_fetch_ths_concept_indices"):
+        monkeypatch.setattr(fetch, name, AsyncMock(side_effect=TimeoutError))
+    assert await sync_indices_meta_table() == len(fetch._STATIC_EXTRA_INDICES) - 1
+    assert await sync_indices_meta_table() == 0
+    async with metadata_sessions() as db:
+        for code in ("000300", seed["symbol"]):
+            row = await db.get(IndexMeta, code)
+            assert (row.name, row.source, row.updated_at) == ("dynamic", "sina", old)
+        assert (await db.get(IndexMeta, fetch._STATIC_EXTRA_INDICES[1]["symbol"])).source == "static"
+
+
+async def test_sync_rolls_back_batch(metadata_sessions, monkeypatch):
+    from sqlalchemy import text
+
+    from app.models.search import Instrument
+    async with metadata_sessions() as db:
+        await db.execute(text("CREATE TRIGGER fail_second BEFORE INSERT ON instruments "
+                              "WHEN NEW.symbol = 'B' BEGIN SELECT RAISE(ABORT, 'failed'); END"))
+        await db.commit()
+    rows = [_row("A", "first"), _row("B", "second")]
+    monkeypatch.setattr(insvc, "_collect", AsyncMock(return_value=rows))
+    assert await insvc.sync_instruments_table() == 0
+    async with metadata_sessions() as db:
+        assert await db.get(Instrument, "A") is None
 
 
 async def test_sync_table_keeps_table_when_all_fail():
@@ -71,6 +149,7 @@ async def test_sync_table_mutex_serializes():
         mock_session.__aexit__ = AsyncMock(return_value=False)
         mock_ctx.return_value = mock_session
 
+        mock_session.execute.return_value.rowcount = 1
         t1 = asyncio.create_task(insvc.sync_instruments_table())
         await start.wait()  # 第一个已进入采集
         # 第二个并发调用——互斥锁应让其立即返回 0（不进入 DB 写路径）

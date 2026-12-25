@@ -13,7 +13,8 @@ round25 R30: 本模块自 `scripts/` 移入 `app/fetchers/`——scripts/ 被 .d
 """
 
 import asyncio
-import os
+
+from app.services.instruments_sync import _sync_disabled as _sync_disabled
 
 # O1 (round8 §7 P0-新): 段级超时——美股源（stock_us_spot_em）在当前网络环境黑洞，
 # 暴露面最短；其余段 30s。超时后该段降级，不阻塞整体启动。
@@ -32,11 +33,6 @@ _SEGMENT_TIMEOUTS = {
 # = 27s < 段预算 30s，单源超时不再弃全段（降级链仍执行）。
 _A_STOCK_SOURCE_TIMEOUTS = {"em": 12.0, "sina": 15.0}
 _HK_SOURCE_TIMEOUTS = {"em": 12.0, "sina": 15.0}
-
-
-def _sync_disabled() -> bool:
-    """O1: 环境开关 INSTRUMENTS_SYNC_DISABLED=1 跳过 instruments 同步。"""
-    return os.environ.get("INSTRUMENTS_SYNC_DISABLED", "").strip().lower() in ("1", "true", "yes")
 
 
 try:
@@ -345,46 +341,11 @@ async def _fetch_us_list() -> list[dict]:
 
 
 async def sync():
-    from sqlalchemy import delete
+    """CLI shares the startup writer, including its timeout and failure guards."""
+    from app.services.instruments_sync import sync_instruments_table
 
-    from app.database import async_session, init_db
-    from app.models.search import Instrument
-
-    # O1 (round8 §7): 环境开关——INSTRUMENTS_SYNC_DISABLED=1 跳过同步
-    if _sync_disabled():
-        print("[sync_instruments] INSTRUMENTS_SYNC_DISABLED=1 — skip sync")
-        return
-
-    print("[sync_instruments] collecting from akshare...")
-    rows = await collect_all()
-    print(f"[sync_instruments] got {len(rows)} instruments")
-
-    await init_db()
-    async with async_session() as session:
-        # N09: 全量替换前校验至少一段成功——全部段失败时保留旧表
-        # （旧代码无条件 delete+add_all：akshare 熔断 → 表被清成只剩 0 行/空表）
-        if not rows:
-            import logging
-            logging.getLogger("sync_instruments").error(
-                "[sync_instruments] ALL segments failed — KEEPING existing table (got 0 rows)"
-            )
-            print("[sync_instruments] ERROR: 所有数据段均失败，保留旧表不替换")
-            return
-        # 全量替换（简单可靠，数据量 ~6000 行无所谓）
-        await session.execute(delete(Instrument))
-        session.add_all([
-            Instrument(
-                symbol=r["symbol"],
-                name=r["name"],
-                market=r["market"],
-                asset_type=r["asset_type"],
-                pinyin=r.get("pinyin", ""),
-                first_letter=r.get("first_letter", ""),
-            )
-            for r in rows
-        ])
-        await session.commit()
-    print(f"[sync_instruments] done. {len(rows)} rows written.")
+    count = await sync_instruments_table()
+    print(f"[sync_instruments] {count} rows written.")
 
 
 if __name__ == "__main__":

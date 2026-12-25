@@ -2,13 +2,12 @@
 N09 (round3-diagnosis-and-optimization-plan.md N09): 拼音搜索无数据。
 
 - collect_all: 失败段打 ERROR 日志 + 每段行数统计（旧仅 WARN print）。
-- sync: 全量替换前校验至少一段成功——全部段失败时保留旧表
+- sync: 委托现有同步服务写入，全部段失败时保留旧表
   （旧代码无条件 delete+add_all：akshare 熔断 → instruments 表被清空只剩 0 行）。
 
 无网络，mock 数据源。
 """
 
-import asyncio
 import logging
 from unittest.mock import AsyncMock, patch
 
@@ -86,21 +85,15 @@ class TestSyncKeepTable:
             "全部段失败时不得执行 delete（旧 bug：表被清空）"
 
     @pytest.mark.asyncio
-    async def test_sync_replaces_when_data_ok(self):
-        """N09 回归: 数据正常时仍全量替换。"""
-        rows = [_row("600519", "贵州茅台"), _row("510300", "沪深300ETF", asset_type="etf")]
-        with patch.object(si, "collect_all", new=AsyncMock(return_value=rows)), \
-             patch("app.database.init_db", new=AsyncMock()), \
-             patch("app.database.async_session") as mock_session_ctx:
-            mock_session = AsyncMock()
-            mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-            mock_session.__aexit__ = AsyncMock(return_value=False)
-            mock_session_ctx.return_value = mock_session
-
-            await si.sync()
-
-        executed = [c.args[0] for c in mock_session.execute.await_args_list]
-        assert any("delete" in str(a).lower() for a in executed if a is not None), \
-            "数据正常时应全量替换（delete + add_all）"
-        assert mock_session.add_all.call_count == 1
-        assert len(mock_session.add_all.call_args[0][0]) == 2
+    @pytest.mark.parametrize("module,service", [
+        ("sync_instruments", "app.services.instruments_sync.sync_instruments_table"),
+        ("sync_indices_meta", "app.services.indices_meta_sync.sync_indices_meta_table"),
+    ])
+    async def test_cli_delegates_without_second_writer(self, module, service):
+        from importlib import import_module
+        cli = import_module("app.fetchers." + module)
+        with patch(service, new=AsyncMock(return_value=2)) as sync, \
+             patch.object(cli, "collect_all", new=AsyncMock(return_value=[])) as collect:
+            await cli.sync()
+        sync.assert_awaited_once_with()
+        collect.assert_not_awaited()

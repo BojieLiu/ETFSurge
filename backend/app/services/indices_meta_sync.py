@@ -8,6 +8,8 @@
 import asyncio
 import logging
 import os
+from datetime import datetime
+from typing import cast
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +36,7 @@ async def _collect() -> list[dict]:
 
 
 async def sync_indices_meta_table() -> int:
-    """全量同步 indices_meta 表。成功返回行数；失败/被锁返回 0；永不抛异常。"""
+    """增量同步 indices_meta 表。成功返回行数；失败/被锁返回 0；永不抛异常。"""
     global _syncing
     if _sync_disabled():
         logger.info("[indices-meta-sync] INDICES_SYNC_DISABLED=1 — skip")
@@ -45,50 +47,66 @@ async def sync_indices_meta_table() -> int:
     async with _sync_lock:
         _syncing = True
         try:
+            started = datetime.utcnow()
             rows = await asyncio.wait_for(_collect(), timeout=_INDICES_SYNC_TIMEOUT)
             if not rows:
                 logger.warning(
                     "[indices-meta-sync] all segments failed — keeping existing table"
                 )
                 return 0
-            from sqlalchemy import delete
+            from sqlalchemy import CursorResult, Table
+            from sqlalchemy.dialects.sqlite import insert
 
             from app.database import async_session, init_db
             from app.models.search import IndexMeta
 
+            from ..fetchers.sync_indices_meta import _to_pinyin
+
+            # No source guarantees a complete listing. Never infer removals from absence.
+            values = []
+            seen: dict[str, str] = {}
+            for r in rows:
+                symbol, market = r.get("symbol"), r.get("market")
+                if not symbol or not market or not r.get("name"):
+                    continue
+                if symbol in seen:
+                    if seen[symbol] != market:
+                        raise ValueError(f"conflicting markets for {symbol}")
+                    continue
+                seen[symbol] = market
+                pinyin = r.get("pinyin") or ""
+                initial = r.get("first_letter") or ""
+                if not pinyin:
+                    pinyin, initial = _to_pinyin(r["name"])
+                values.append(dict(symbol=symbol, name=r["name"], market=market,
+                                   category=r.get("category", "broad"),
+                                   index_type=r.get("index_type", "price"),
+                                   source=r.get("source", "sync"), pinyin=pinyin,
+                                   first_letter=initial, updated_at=started))
+            if not values:
+                return 0
+            # Compare inside SQLite so a late CLI/startup batch cannot overwrite a
+            # newer observation. Keep local activation flags and foreign-market rows.
+            t = IndexMeta.__table__
+            stmt = insert(cast(Table, t))
+            new = stmt.excluded
+            update_fields = ("name", "category", "index_type", "source", "pinyin", "first_letter", "updated_at")
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[t.c.symbol],
+                set_={key: new[key] for key in update_fields},
+                where=(
+                    (t.c.market == new.market) & (new.source != "static")
+                    & (t.c.updated_at.is_(None) | (t.c.updated_at < new.updated_at))
+                ),
+            )
             await init_db()
             async with async_session() as session:
-                await session.execute(delete(IndexMeta))
-                seen: set[tuple[str, str]] = set()
-                added = []
-                for r in rows:
-                    key = (str(r.get("symbol", "")), str(r.get("market", "")))
-                    if key in seen or not key[0]:
-                        continue
-                    seen.add(key)
-                    pinyin = r.get("pinyin") or ""
-                    first_letter = r.get("first_letter") or ""
-                    if not pinyin:
-                        try:
-                            # round25 R30: 同 R30——生产代码自 scripts/ 移入 app/fetchers/
-                            from ..fetchers.sync_indices_meta import _to_pinyin
-                            pinyin, first_letter = _to_pinyin(r.get("name", ""))
-                        except Exception:
-                            pass
-                    added.append(IndexMeta(
-                        symbol=r["symbol"],
-                        name=r["name"],
-                        market=r["market"],
-                        category=r.get("category", "broad"),
-                        index_type=r.get("index_type", "price"),
-                        source=r.get("source", "sync"),
-                        pinyin=pinyin,
-                        first_letter=first_letter,
-                    ))
-                session.add_all(added)
+                result = await session.execute(stmt, values)
                 await session.commit()
-            logger.info("[indices-meta-sync] synced %d rows", len(added))
-            return len(added)
+            written = cast(CursorResult, result).rowcount
+            if written < len(values):
+                logger.info("[indices_meta_sync] kept %d existing rows on conflict", len(values) - written)
+            return written
         except Exception as e:  # noqa: BLE001
             logger.warning("[indices-meta-sync] sync failed (non-fatal): %s", e)
             return 0
