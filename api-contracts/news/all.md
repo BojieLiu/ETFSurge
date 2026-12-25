@@ -256,3 +256,9 @@ Used for **individual hot-push** items. On connect, server sends a batch of indi
 | Frontend re-sorts after any WS merge | ☐ | N/A | Added in news-timeline-fix |
 | Multi-item WS push order preserved | ☐ | N/A | Added in news-timeline-fix |
 | No-sort_time fallback to time string | ☐ | N/A | Added in news-timeline-fix |
+
+## Round64 · Headline refresh / 头条刷新
+
+同一轮新鲜头条只取一次。保留 WS 初始 news 快照与 news_batch 格式，按标题去重并保持源排序。空批、失败、锁冲突不推进上次成功标题集合。整批广播异常时下轮重试仍存在的新增项，断线客户端重连用快照补齐。
+
+A → empty → [B, B, A] yields batches [A], [B]. A failed broadcast must not consume B. No extra fetch or second timer.

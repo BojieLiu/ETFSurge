@@ -192,15 +192,14 @@ class NewsMixin:
             return []
 
 
-    def refresh_news(self) -> None:
+    def refresh_news(self) -> list[dict]:
         """同步刷新新闻分类缓存（headlines/macro/global 分别入桶）。
 
         R23 (round24): 委托 `_refresh_news_buckets_safe`——加锁 + 失败/空桶回退上次非空。
         """
-        self._refresh_news_buckets_safe()
+        return self._refresh_news_buckets_safe()
 
-
-    def _refresh_news_buckets_safe(self) -> None:
+    def _refresh_news_buckets_safe(self) -> list[dict]:
         """R23 (round24): 安全刷新新闻桶。
 
         - 加锁：避免懒刷新与后台任务并发刷新互相踩踏（高负载下瞬态返 0 的根因之一）。
@@ -216,7 +215,7 @@ class NewsMixin:
             self._news_refresh_lock = lock
         # 非阻塞抢锁：抢不到说明别的协程/任务正在刷新，直接复用当前桶（可能略旧但不为空）
         if not lock.acquire(blocking=False):
-            return
+            return []
         try:
             prev = self._news_buckets or {}
             try:
@@ -243,11 +242,14 @@ class NewsMixin:
                     len(prev.get("headlines", [])), len(prev.get("macro", [])),
                     len(prev.get("global", [])),
                 )
+                # Never broadcast a previous bucket as a fresh headline batch.
+                return headlines
             except Exception as e:
                 logger.exception("[hub] refresh_news failed: %s", e)
                 # 失败时保留上次非空桶，避免整体置空
                 if self._news_buckets is None:
                     self._news_buckets = prev
                 self._news_cache_ts = time.time()
+                return []
         finally:
             lock.release()

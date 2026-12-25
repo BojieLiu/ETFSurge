@@ -412,7 +412,10 @@ async def lifespan(app: FastAPI):
         while True:
             try:
                 from .services.market_data_hub import market_data_hub
-                await asyncio.wait_for(asyncio.to_thread(market_data_hub.refresh_news), timeout=20)
+                from .tasks.news_refresh import refresh_news_cache
+                headlines = await asyncio.wait_for(asyncio.to_thread(market_data_hub.refresh_news), timeout=20)
+                if headlines:
+                    await refresh_news_cache(headlines)
                 # R5-1-1: 预热期 LLM 错峰——预热完成前跳过 LLM 附属调用（news 摘要）。
                 _warmup_done = all(
                     v.get("done") for v in getattr(app.state, "warmup", {}).values()

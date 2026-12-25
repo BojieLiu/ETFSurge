@@ -240,20 +240,19 @@ class TestIndividualFetcherSortTime:
 class TestNewsRefreshBatch:
     """news_refresh 批次推送行为。"""
 
-    @patch("app.services.market_data_hub.market_data_hub.get_news_headlines")
-    @patch("app.tasks.news_refresh.manager")
-    async def test_first_cycle_broadcasts_batch(self, mock_manager, mock_fetch):
+    @patch("app.tasks.news_refresh.manager", autospec=True)
+    async def test_first_cycle_broadcasts_batch(self, mock_manager):
         """首轮应广播一条 news_batch 消息（数组），而非逐条广播。"""
-        from app.tasks.news_refresh import _last_titles, refresh_news_cache
+        from app.tasks.news_refresh import _last_titles
 
         # 重置
         _last_titles.clear()
 
-        mock_fetch.return_value = [
+        headlines = [
             {"id": "1", "title": "新闻A", "time": "2026-07-26 15:30:00", "sort_time": 1802410200},
             {"id": "2", "title": "新闻B", "time": "2026-07-26 14:00:00", "sort_time": 1802402400},
         ]
-        await refresh_news_cache()
+        await refresh_news_cache(headlines)
 
         # 验证 broadcast 被调用，且参数是 news_batch 消息
         assert mock_manager.broadcast.call_count >= 1
@@ -269,23 +268,22 @@ class TestNewsRefreshBatch:
         # 批次内已排序（最新在前）
         assert batch_data["data"][0]["sort_time"] >= batch_data["data"][1]["sort_time"]
 
-    @patch("app.services.market_data_hub.market_data_hub.get_news_headlines")
-    @patch("app.tasks.news_refresh.manager")
-    async def test_subsequent_cycle_only_new_titles(self, mock_manager, mock_fetch):
+    @patch("app.tasks.news_refresh.manager", autospec=True)
+    async def test_subsequent_cycle_only_new_titles(self, mock_manager):
         """后续轮次只推新增条目。"""
-        from app.tasks.news_refresh import _last_titles, refresh_news_cache
+        from app.tasks.news_refresh import _last_titles
 
         # 模拟已有旧条目
         _last_titles.clear()
         _last_titles.add("新闻A")
 
-        mock_fetch.return_value = [
+        headlines = [
             {"id": "1", "title": "新闻A", "time": "2026-07-26 15:30:00", "sort_time": 1802410200},
             {"id": "3", "title": "新闻C", "time": "2026-07-26 16:00:00", "sort_time": 1802412000},
         ]
         # 重置 call count
         mock_manager.reset_mock()
-        await refresh_news_cache()
+        await refresh_news_cache(headlines)
 
         # 应只广播了包含新闻C的 batch
         batch_calls = [
@@ -525,3 +523,25 @@ async def test_market_fallback_marks_scope(monkeypatch):
     assert d.get("news_items"), "市态级降级仍应注入全市场新闻（供 regime 输入）"
     # 全市场新闻注入时标注"非个股值"——前端/明细据此避免误导
     assert d.get("news_items") == _news_items()[-30:]
+
+async def test_refresh_delivers_fresh_batch_only_once_and_retries_failed_send(monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.tasks import news_refresh
+    from app.services.market_data_hub import market_data_hub as hub
+
+    a, b = {"title": "A"}, {"title": "B"}
+    source = MagicMock(side_effect=[[a], [], [b, b, a], [b, a], [b, a]])
+    send = AsyncMock(side_effect=[None, RuntimeError("offline"), None])
+    monkeypatch.setattr(news_refresh, "_last_titles", set())
+    monkeypatch.setattr(news_refresh.manager, "broadcast", send)
+    monkeypatch.setattr(hub, "_news_buckets", None)
+    monkeypatch.setattr(hub, "_news_cache", None)
+    monkeypatch.setattr(hub, "_news_cache_ts", 0)
+    monkeypatch.setattr(news_fetcher, "fetch_news_headlines", source)
+    monkeypatch.setattr(news_fetcher, "fetch_macro_news", lambda: [])
+    monkeypatch.setattr(news_fetcher, "fetch_global_news", lambda: [])
+    for _ in range(5):
+        await refresh_news_cache(hub.refresh_news())
+    assert source.call_count == 5
+    assert [c.args[1]["data"] for c in send.await_args_list] == [[a], [b], [b]]
+    assert news_refresh._last_titles == {"A", "B"}
