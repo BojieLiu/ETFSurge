@@ -102,6 +102,22 @@ describe('renderPosterCanvas (markdown-leak regression)', () => {
     return { fakeCanvas, spy }
   }
 
+  it.each([['模型 · deepseek', '模型 · deepseek'], [undefined, '模型未知']])(
+    'draws the branded title, model (%s) and disclaimer on the preview canvas',
+    (modelLine, expected) => {
+      const ctx = mockCtx()
+      const { spy } = withFakeCanvas(ctx)
+      try {
+        renderPosterCanvas({ title: '行情摘要', body: '测试', modelLine, disclaimer: '仅供参考' })
+        const drawn = ctx.fillText.mock.calls.map(([text]) => text)
+        expect(drawn).toEqual(expect.arrayContaining(['⚡ ETFSurge', '行情摘要', expected, '仅供参考']))
+        if (modelLine) expect(drawn).not.toContain('模型未知')
+      } finally {
+        spy.mockRestore()
+      }
+    },
+  )
+
   it('never draws raw markdown tokens; bullets become • glyph', () => {
     const ctx = mockCtx()
     const { spy } = withFakeCanvas(ctx)
