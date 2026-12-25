@@ -246,3 +246,21 @@ def patch_hub(monkeypatch):
                    return_value=[]):
             yield
     return _cm()
+
+def test_final_pair_weights_follow_budget_without_rewriting_reduction_events():
+    from app.services.strategy_design import _reconcile_after_enforce
+
+    warnings = [
+        {"type": "near_substitute", "pair": ["A", "B"], "combined_weight": .30},
+        {"type": "unevaluated", "pair": ["B", "A"], "combined_weight": .30},
+        {"type": "near_substitute", "status": "merged", "family": "chip",
+         "pair": ["C", "D"], "combined_weight": .24},
+        {"pair": ["A", "B"], "reduced_symbol": "B", "combined_weight": .34},
+        {"type": "unevaluated", "pair": ["A", "missing"], "combined_weight": .19},
+    ]
+    plan = {"etfs": [{"symbol": "A", "weight": .2}, {"symbol": "B", "weight": .0786}],
+            "risk_metrics": {"correlation_warnings": warnings,
+                             "merged_substitutes": [{"family": "chip", "kept_symbol": "A"}]}}
+    _reconcile_after_enforce([plan], 100000)
+    assert [w["combined_weight"] for w in warnings] == [.2786, .2786, .2, .34, .19]
+    assert [a["target_amount"] for a in plan["etfs"]] == [20000, 7860, 72140]

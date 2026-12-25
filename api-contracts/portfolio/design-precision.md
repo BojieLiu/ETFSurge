@@ -131,3 +131,9 @@ POST /api/v1/portfolio/design-async   （异步任务结果同结构）
 - 后端单测: `backend/tests/test_round24_data_precision.py`（degraded→coarse / 正常→exact / 输入缺失→exact 不误报 / missing_pct 计算）
 - 前端单测: `frontend/src/test/DesignResult.r3precision.spec.js`（coarse 态断言「不出现 21.0%」「出现 ≈20%」「因子分为偏弱」+ exact 态回归）
 - verify_e2e: `section_portfolio` 断言 design 详情含 `data_precision.mode ∈ {exact, coarse}`
+
+## Round64 · Final weights / 最终权重
+
+在最终层预算约束后，risk_metrics.correlation_warnings 中 near_substitute、unevaluated 的 combined_weight 使用最终持仓小数权重（四位）。已合并家族用 merged_substitutes.kept_symbol 对应的最终权重。未识别的事件或配对缺失时保留原值。削减事件的合计保留触发时点口径。
+
+After final sizing, 0.2 + 0.0786 gives 0.2786 for an active pair. A merged family uses its surviving holding once. Reduction events retain their pre-adjustment value. No normalization.

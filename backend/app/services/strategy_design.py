@@ -683,25 +683,7 @@ async def generate_enhanced_design(
             _prec = market_context.get("data_precision") or {}
             if _prec.get("mode") == "coarse":
                 _apply_precision_bucketing(allocs, _prec)
-            # Add target_amount for each allocation
-            for a in s["etfs"]:
-                a["target_amount"] = round(capital * a.get("weight", 0), 2)
-
-            # R208: 桶化可能改写权重，刷新 correlation_warnings.combined_weight，
-            # 使其与桶后最终权重一致（避免结构性过期）。
-            _rm = s.get("risk_metrics") or {}
-            _warnings = _rm.get("correlation_warnings") or []
-            if _warnings:
-                _wmap = {a.get("symbol"): a.get("weight", 0.0) for a in s["etfs"]
-                         if a.get("symbol")}
-                for _w in _warnings:
-                    _pair = _w.get("pair") or []
-                    _w["combined_weight"] = round(
-                        sum(_wmap.get(sym, 0.0) for sym in _pair), 4)
             strategies.append(s)
-
-        # 5. target_amount 一致性校验
-        _validate_target_amount_consistency(strategies, capital)
 
         # R140 (round39): orchestrator 末尾二次强制 enforce 层预算——仅
         # _select_and_weight 返回时的单次 enforce 不够：_dedup_same_index
@@ -721,7 +703,7 @@ async def generate_enhanced_design(
             logger.debug("[strategy_design] R140 final enforce skipped: %s", _e)
 
         # round51 方案 B (R162/R163): enforce 缩放层权重后回补 cash 行 + 重算
-        # target_amount, 再跑第二次一致性校验。R140 enforce 缩掉的是「非现金权重」,
+        # target_amount, 校验最终金额一致性。R140 enforce 缩掉的是「非现金权重」,
         # 缩掉部分必须回流 cash 行（1−Σnon_cash, 与 :663 同一公式）, 否则出现
         # 「既不在持仓也不在现金」的悬空资金（design15 balanced GAP +0.05 实证）;
         # 同时 target_amount 若仍按缩放前旧权重, 与 weight 脱节（+36% 实证）。
@@ -1315,7 +1297,7 @@ def _reconcile_after_enforce(strategies: list[dict], capital: float) -> None:
     （缩掉的权重既不在持仓也不在现金 → R162 悬空）, 且 target_amount 仍按旧
     权重 → 与 weight 脱节（R163）。本函数在 enforce 之后原地修复:
 
-    1. 每标的 target_amount = round(capital × weight, 2)（与 :692 同一公式）;
+    1. 每标的 target_amount = round(capital × weight, 2);
     2. cash 行重算 = round(1 − Σnon_cash, 4)（与上方 cash 计算同一公式）;
        缩放后 Σnon_cash < 1 而 cash 行缺失/为 0 时重建 cash 行。
     约束: 不归一化各层权重（AGENTS.md「权重不归一化」）; Σnon_cash ≥ 1 时不造
@@ -1330,6 +1312,23 @@ def _reconcile_after_enforce(strategies: list[dict], capital: float) -> None:
             w = a.get("weight", 0)
             if isinstance(w, (int, float)):
                 a["target_amount"] = round(capital * w, 2)
+        # 近替代告警反映最终持仓，削减事件保留触发时的权重。
+        metrics = s.get("risk_metrics") or {}
+        if metrics.get("correlation_warnings"):
+            weights = {a["symbol"]: a["weight"] for a in etfs
+                       if a.get("symbol") and isinstance(a.get("weight"), (int, float))}
+            kept = {m["family"]: m.get("kept_symbol")
+                    for m in metrics.get("merged_substitutes") or [] if m.get("family")}
+            for warning in metrics["correlation_warnings"]:
+                if warning.get("type") not in ("near_substitute", "unevaluated"):
+                    continue
+                pair = warning.get("pair") or []
+                if warning.get("status") == "merged":
+                    survivor = kept.get(warning.get("family"))
+                    if survivor in weights:
+                        warning["combined_weight"] = round(weights[survivor], 4)
+                elif len(pair) == 2 and all(sym in weights for sym in pair):
+                    warning["combined_weight"] = round(sum(weights[sym] for sym in pair), 4)
         # R162: cash 行对齐 1 − Σnon_cash
         total_weight = sum(a.get("weight", 0) for a in etfs
                           if a.get("symbol") != "CASH")

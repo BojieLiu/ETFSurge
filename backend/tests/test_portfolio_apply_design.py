@@ -297,3 +297,25 @@ class TestPortfolioChangedBroadcast:
         monkeypatch.setattr(pr, "add_etf", fake_add)
         result = await pr.create_etf(MagicMock(), MagicMock())
         assert result.symbol == "510300", "广播失败不应影响写库端点响应"
+
+async def test_applied_weights_match_exact_plan_in_isolated_storage(tmp_path):
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from app.models.portfolio import PortfolioETF
+    from app.services.portfolio.design import apply_portfolio_design
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'apply.db'}")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(PortfolioETF.__table__.create)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        weights = {"159995": .0786, "588000": 0}
+        symbols = [*weights, "510300"]
+        with patch("app.fetchers.etf_scanner.fetch_all_etfs_base", return_value=[]):
+            async with sessions() as db:
+                await apply_portfolio_design(db, {"symbols": symbols, "weights": weights})
+        async with sessions() as db:
+            rows = (await db.scalars(select(PortfolioETF))).all()
+            assert {r.symbol: r.target_weight for r in rows} == {**weights, "510300": .1}
+    finally:
+        await engine.dispose()
